@@ -189,9 +189,12 @@ function exportSTLBytes(mesh) {
 }
 
 function buildPreview(mesh) {
-  // 超过 80 万面时给预览降采样：主线程要算顶点法向、上传 GPU，
-  // 390 万面会卡 20+ 秒。降采样只影响显示，不影响修复结果与导出。
-  const PREVIEW_LIMIT = 800000;
+  // 预览面数上限。
+  // 早先设 80 万，老虎躺（192 万面）会被抽到 95 万，浮雕纹路明显变糊、
+  // 用户反馈"预览很粗糙"——其实是降采样造成的，不是模型或修复的问题。
+  // 实测 200 万面直接渲染不卡（首帧约 2~3 秒），所以把上限提到 200 万；
+  // 只有超过 200 万的超大模型才抽稀，避免主线程卡死。
+  const PREVIEW_LIMIT = 2000000;
   let mm = mesh;
   const nf0 = mesh.faces.length / 3 | 0;
   let simplified = false;

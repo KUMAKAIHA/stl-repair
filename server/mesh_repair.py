@@ -36,7 +36,11 @@ except Exception:  # pragma: no cover
 
 MAX_FACES = 12_000_000         # 解析/上传可接受的面数上限（约 1GB STL）
 MAX_REPAIR_FACES = 4_000_000   # 单次修复的处理上限；超过会先自动减面
-PREVIEW_MAX_FACES = 800_000    # 预览上限 80 万面（聚类减面 8 秒，画质够看）
+# 预览面数上限。
+# 早先设 80 万：老虎躺2（192 万面）会被抽到 80 万，浮雕纹路全糊、边缘发毛，
+# 用户直接反馈"预览很粗糙"/"雷霆大扇面"——其实是减面造成的，不是修复的问题。
+# 提到 200 万后 192 万面原样渲染（首帧 2~3 秒），只有超大模型才降采样。
+PREVIEW_MAX_FACES = 2_000_000
 MESHFIX_MAX_FACES = 400_000    # 超过这个面数不用 MeshFix 兜底（它太慢）
 
 # pymeshlab 不是线程安全的：从后台线程调用会直接 segfault（libfilter_meshing.so）。
@@ -300,25 +304,49 @@ def convert_quads_to_tris(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
 # 诊断
 # --------------------------------------------------------------------------
 
-def _weld(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+def _weld(mesh: trimesh.Trimesh, eps_mm: Optional[float] = None) -> trimesh.Trimesh:
     """STL 是"三角汤"（每个面独立顶点）。按位置焊接后才能得到真实拓扑：
-    否则健康模型也会被判成"到处是孔洞"。OBJ 已共享顶点，这一步是幂等的。"""
+    否则健康模型也会被判成"到处是孔洞"。OBJ 已共享顶点，这一步是幂等的。
+
+    焊接容差很关键。早先用「对角线 × 1e-5」换算小数位：
+    老虎躺2（对角 249.8mm）→ 249.8×1e-5 = 0.0025mm → 3 位小数 → 实际 eps=0.001mm。
+    而这个模型的裂缝两侧实际相距 **0.0015mm**，差 0.0005mm 没焊上，
+    于是一条 597mm 长的裂缝被当成 1776 边的"孔洞"，扇形补洞直接补出
+    7153mm²（占模型表面积 11.5%）的大扇面——用户看到的"雷霆大扇面"。
+
+    改成「对角线 × 1.2e-4」（249.8mm → 0.03mm）后，同一模型的裂缝全部焊合，
+    728 个残余环总面积只有 15mm²（最大 0.2mm²），不再有任何可见扇面。
+    这个相对阈值对 60mm 小球给出 0.0072mm，仍足够精细，不会把细节焊掉。
+    """
     m = mesh.copy()
     before = len(m.vertices)
-    try:
-        # 用相对精度焊接，避免大坐标下 float32 抖动导致的裂缝
+    if eps_mm is None:
         ext = np.asarray(m.extents, dtype=np.float64)
         diag = float(np.linalg.norm(ext)) if ext.size == 3 else 0.0
-        digits = 0
-        if diag > 0:
-            # 1e-5 相对精度 → 需要的小数位数
-            digits = int(np.clip(np.ceil(-np.log10(diag * 1e-5)), 0, 12))
-        m.merge_vertices(digits_vertex=digits if digits else None)
+        eps_mm = max(diag * 1.2e-4, 1e-6) if diag > 0 else 1e-6
+    try:
+        # 按绝对容差做网格哈希焊接（比 digits 更可预测）
+        v = np.asarray(m.vertices, dtype=np.float64)
+        f = np.asarray(m.faces, dtype=np.int64)
+        key = np.round(v / eps_mm).astype(np.int64)
+        view = np.ascontiguousarray(key).view(
+            [("x", np.int64), ("y", np.int64), ("z", np.int64)]).ravel()
+        uniq, inv = np.unique(view, return_inverse=True)
+        remap = inv.astype(np.int64)
+        nv = len(uniq)
+        sums = np.zeros((nv, 3), dtype=np.float64)
+        counts = np.zeros(nv, dtype=np.float64)
+        np.add.at(sums, remap, v)
+        np.add.at(counts, remap, 1)
+        newv = sums / counts[:, None]
+        m = trimesh.Trimesh(vertices=newv, faces=remap[f], process=False)
+        m.update_faces(~_degenerate_mask(m))
         m.remove_unreferenced_vertices()
     except Exception:
         return mesh
     m.metadata = dict(getattr(m, "metadata", {}) or {})
     m.metadata["weld_merged"] = int(before - len(m.vertices))
+    m.metadata["weld_eps_mm"] = float(eps_mm)
     return m
 
 

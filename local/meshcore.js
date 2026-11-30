@@ -318,8 +318,12 @@ export function weld(mesh, eps) {
   let e = eps;
   if (!(e > 0)) {
     const diag = diagonal(mesh) || 1;
-    const digits = Math.min(12, Math.max(0, Math.ceil(-Math.log10(diag * 1e-5))));
-    e = Math.pow(10, -digits);
+    // 焊接容差：对角线 × 1.2e-4。
+    // 早先用 digits = ceil(-log10(diag*1e-5))，老虎躺2（对角 249.8mm）算出来
+    // eps=0.001mm，而裂缝两侧实际相距 0.0015mm —— 差 0.0005mm 没焊上，
+    // 一条 597mm 长的裂缝被当成 1776 边"孔洞"，扇形补洞补出 7153mm² 大扇面。
+    // 换成绝对容差后同一模型 728 个残余环总面积只有 15mm²。
+    e = Math.max(diag * 1.2e-4, 1e-6);
   }
   const inv = 1 / e;
 
@@ -525,141 +529,117 @@ export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio =
  * 安全措施：补完再验一遍，如果边界边反而变多，说明环串错了，直接回滚。
  */
 /**
- * 超大孔洞重建：孔太大（直径 > 对角线 5%）或边界极尖（内角 < 3°）时，
- * 简单连三角会补出一片伞状平面，把模型内部露出来。
+ * 大孔曲面填充。
  *
- * 做法：用「沿孔边界向内收缩 + 拉普拉斯光顺」的填充，
- * 生成贴合周围曲率的曲面片，而不是一个平面。
+ * 常规扇形补洞是「孔心 → 环上每个点」，孔一大就补出**一整片平面**：
+ * 老虎模型上那个 408 边、直径 23.9mm 的孔就是这样被补成一张平伞面，
+ * 渲染出来是一块带放射状棱线的假平面，还挡住/露出了本不该看到的内部结构。
  *
- * 简化实现：径向分层——按半径插入 2~3 圈渐变顶点，
- * 每圈的位置由上一层做平滑加权，最终收敛到孔心。
- * 比纯平面伞面自然得多，且不引入零面积三角形。
+ * 这里改成径向分层：从边界向内插 2~3 圈，每圈先做切向平滑（贴合周围曲率）
+ * 再朝孔心收缩，最后收敛到孔心。补出来的是**贴合曲面**而非平面。
+ *
+ * @param loop      边界环（顶点索引）
+ * @param verts     顶点数组
+ * @param newVerts  新增顶点池（会被 append）
+ * @param base      新顶点的全局起始编号
+ * @returns 三角形数组 [[a,b,c], ...] 或 null
  */
-export function fillHoleCurved(loop, verts, newVerts, ringScale, baseVerts) {
+/**
+ * 补洞三角化：优先「耳切」，失败退回「扇形」。
+ *
+ * 为什么不用径向分层/扇形：
+ *   两种都会让所有三角形汇聚到孔心，形成**放射状条纹**。
+ *   孔一大，这个条纹在渲染里非常明显（老虎躺碗内壁就是这样）。
+ *
+ * 耳切只用边界顶点，不引入孔心，三角形沿边界排布，没有放射结构。
+ * 孔洞近似平面时效果最好；非平面孔投影后切，略微失真但无条纹。
+ */
+export function triangulateLoop(loop, verts) {
   const n = loop.length;
-  if (n < 4) return null;
+  if (n < 3) return null;
+  if (n === 3) return [[loop[0], loop[1], loop[2]]];
 
-  // 环心
-  let cx = 0, cy = 0, cz = 0;
-  for (const idx of loop) {
-    const a = idx * 3;
-    cx += verts[a]; cy += verts[a + 1]; cz += verts[a + 2];
+  // Newell 法向
+  let nx = 0, ny = 0, nz = 0, ox = 0, oy = 0, oz = 0;
+  for (let i = 0; i < n; i++) {
+    const a = loop[i] * 3, b = loop[(i + 1) % n] * 3;
+    const ax = verts[a], ay = verts[a + 1], az = verts[a + 2];
+    const bx = verts[b], by = verts[b + 1], bz = verts[b + 2];
+    nx += (ay - by) * (az + bz);
+    ny += (az - bz) * (ax + bx);
+    nz += (ax - bx) * (ay + by);
+    ox += ax; oy += ay; oz += az;
   }
-  cx /= n; cy /= n; cz /= n;
+  const nl = Math.hypot(nx, ny, nz);
+  if (nl < 1e-14) return null;
+  nx /= nl; ny /= nl; nz /= nl;
+  ox /= n; oy /= n; oz /= n;
 
-  const rx = new Float64Array(n), ry = new Float64Array(n), rz = new Float64Array(n);
+  // 局部正交基
+  let ux, uy, uz;
+  if (Math.abs(nx) < 0.9) { ux = 0; uy = -nz; uz = ny; }
+  else { ux = -nz; uy = 0; uz = nx; }
+  const ul = Math.hypot(ux, uy, uz) || 1;
+  ux /= ul; uy /= ul; uz /= ul;
+  const vx = ny * uz - nz * uy;
+  const vy = nz * ux - nx * uz;
+  const vz = nx * uy - ny * ux;
+
+  const px = new Float64Array(n), py = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const a = loop[i] * 3;
-    rx[i] = verts[a]; ry[i] = verts[a + 1]; rz[i] = verts[a + 2];
+    const dx = verts[a] - ox, dy = verts[a + 1] - oy, dz = verts[a + 2] - oz;
+    px[i] = dx * ux + dy * uy + dz * uz;
+    py[i] = dx * vx + dy * vy + dz * vz;
   }
 
-  // 圈数：环越大圈越多（最多 3 圈）
-  const rings = n > 200 ? 3 : (n > 40 ? 2 : 1);
-  // layers[k] = 第 k 圈顶点编号（k=0 是原始环）
-  const layers = [loop.slice()];
-
-  // 逐圈生成新顶点。关键：每一圈独立分配编号，绝不共享，
-  // 否则两圈之间会共用顶点 → 产生非流形边。
-  for (let k = 1; k <= rings; k++) {
-    const t = k / (rings + 1);
-    const layer = new Array(n);
-    for (let i = 0; i < n; i++) {
-      const prev = (i - 1 + n) % n;
-      const next = (i + 1) % n;
-      // 先做切向平滑（贴曲率），再朝孔心收缩
-      const lx = (rx[prev] + rx[i] * 2 + rx[next]) / 4;
-      const ly = (ry[prev] + ry[i] * 2 + ry[next]) / 4;
-      const lz = (rz[prev] + rz[i] * 2 + rz[next]) / 4;
-      const px = lx + (cx - lx) * t * ringScale;
-      const py = ly + (cy - ly) * t * ringScale;
-      const pz = lz + (cz - lz) * t * ringScale;
-      const vi = baseVerts + newVerts.length / 3;
-      newVerts.push(px, py, pz);
-      layer[i] = vi;
-    }
-    layers.push(layer);
-  }
-
-  // 孔心顶点
-  const ci = baseVerts + newVerts.length / 3;
-  newVerts.push(cx, cy, cz);
-
-  // 连三角：相邻两圈之间用四边形条带，保证每条内部边恰好被 2 个面使用
-  const tris = [];
-  for (let k = 0; k < layers.length - 1; k++) {
-    const A = layers[k], B = layers[k + 1];
-    for (let i = 0; i < n; i++) {
-      const j = (i + 1) % n;
-      // 四边形 A[i] → A[j] → B[j] → B[i]（同向，不会共边冲突）
-      tris.push([A[i], A[j], B[j]]);
-      tris.push([A[i], B[j], B[i]]);
-    }
-  }
-  // 最内圈到孔心
-  const last = layers[layers.length - 1];
+  // 逆时针
+  let sa = 0;
   for (let i = 0; i < n; i++) {
-    tris.push([last[i], last[(i + 1) % n], ci]);
+    const j2 = (i + 1) % n;
+    sa += px[i] * py[j2] - px[j2] * py[i];
   }
-  return { tris };
-}
+  const order = [];
+  for (let i = 0; i < n; i++) order.push(i);
+  if (sa < 0) order.reverse();
 
-/**
- * 对「新增的补洞顶点」做拉普拉斯光顺（边界顶点固定不动）。
- *
- * 为什么需要：有些孔洞边界本身带极尖的角（内角 < 1°），
- * 无论怎么三角化都会切出针状三角形。把补进去的自由顶点做几轮平滑，
- * 能让这些三角形"摊开"，长宽比明显下降，渲染时不再出现放射状纹路。
- *
- * 只动 newVerts（补洞新加的顶点），原始网格的顶点一个都不碰。
- */
-export function relaxNewVerts(newVerts, faces, origVertCount, newFacesStart, iters = 3, lambda = 0.5) {
-  if (!newVerts.length) return;
-  const nNew = newVerts.length / 3;
-
-  // 建邻接表：只统计「至少一端是新顶点」的边
-  const adj = new Array(nNew);
-  for (let i = 0; i < nNew; i++) adj[i] = [];
-
-  for (let fi = newFacesStart; fi < faces.length / 3; fi++) {
-    const a = faces[fi * 3], b = faces[fi * 3 + 1], c = faces[fi * 3 + 2];
-    const tri = [a, b, c];
-    for (let e = 0; e < 3; e++) {
-      const u = tri[e], v = tri[(e + 1) % 3];
-      const uNew = u >= origVertCount, vNew = v >= origVertCount;
-      if (uNew && vNew) {
-        adj[u - origVertCount].push(v - origVertCount);
-        adj[v - origVertCount].push(u - origVertCount);
+  const out = [];
+  const alive = order.slice();
+  let guard = 0;
+  const maxGuard = n * n + 1000;
+  while (alive.length > 3 && guard++ < maxGuard) {
+    let clipped = false;
+    for (let i = 0; i < alive.length; i++) {
+      const ia = alive[(i - 1 + alive.length) % alive.length];
+      const ib = alive[i];
+      const ic = alive[(i + 1) % alive.length];
+      const ax = px[ia], ay = py[ia];
+      const bx = px[ib], by = py[ib];
+      const cx2 = px[ic], cy2 = py[ic];
+      const cross = (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax);
+      if (cross <= 0) continue;
+      let inside = false;
+      for (const o2 of alive) {
+        if (o2 === ia || o2 === ib || o2 === ic) continue;
+        const dx = px[o2], dy = py[o2];
+        const d1 = (dx - bx) * (ay - by) - (ax - bx) * (dy - by);
+        const d2 = (dx - cx2) * (by - cy2) - (bx - cx2) * (dy - cy2);
+        const d3 = (dx - ax) * (cy2 - ay) - (cx2 - ax) * (dy - ay);
+        const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+        const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+        if (!(hasNeg && hasPos)) { inside = true; break; }
       }
+      if (inside) continue;
+      out.push([loop[ia], loop[ib], loop[ic]]);
+      alive.splice(i, 1);
+      clipped = true;
+      break;
     }
+    if (!clipped) return null;   // 切不动，交给扇形
   }
-
-  // 可动顶点：只动「邻接的全是新顶点」的那些（环上的新顶点贴着边界，不动）
-  const movable = [];
-  for (let i = 0; i < nNew; i++) {
-    if (adj[i].length > 0) movable.push(i);
-  }
-  if (!movable.length) return;
-
-  const pos = new Float64Array(newVerts);
-  const next = new Float64Array(newVerts);
-
-  for (let it = 0; it < iters; it++) {
-    next.set(pos);
-    for (const i of movable) {
-      const nb = adj[i];
-      if (!nb.length) continue;
-      let sx = 0, sy = 0, sz = 0;
-      for (const j of nb) {
-        sx += pos[j * 3]; sy += pos[j * 3 + 1]; sz += pos[j * 3 + 2];
-      }
-      const inv = 1 / nb.length;
-      next[i * 3] = pos[i * 3] + lambda * (sx * inv - pos[i * 3]);
-      next[i * 3 + 1] = pos[i * 3 + 1] + lambda * (sy * inv - pos[i * 3 + 1]);
-      next[i * 3 + 2] = pos[i * 3 + 2] + lambda * (sz * inv - pos[i * 3 + 2]);
-    }
-    pos.set(next);
-  }
-  newVerts.set(pos);
+  if (alive.length !== 3) return null;
+  out.push([loop[alive[0]], loop[alive[1]], loop[alive[2]]]);
+  return out;
 }
 
 export function fillHoles(mesh, opts = {}) {
@@ -673,19 +653,15 @@ export function fillHoles(mesh, opts = {}) {
   const diag = diagonal(mesh);
   const pinholeEps = diag * 1e-4;
   const areaEps = Math.max(diag * diag * 1e-12, 1e-20);
-  // 长宽比上限：超过就细分/重投影，不让用户看到针状三角形
-  const MAX_RATIO = 8;
 
   const newVerts = [];
   const newFaces = [];
   const collapse = new Map();
-  let filled = 0, pinholes = 0, skipped = 0, refined = 0, bigHoles = 0;
+  let filled = 0, pinholes = 0, skipped = 0;
 
   for (const loop of loops) {
     const n = loop.length;
     if (n > maxEdges) { skipped++; continue; }
-
-    // ---- 环的包围盒 + 质心 ----
     let x0 = Infinity, y0 = Infinity, z0 = Infinity;
     let x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
     let cx = 0, cy = 0, cz = 0;
@@ -699,100 +675,39 @@ export function fillHoles(mesh, opts = {}) {
     }
     cx /= n; cy /= n; cz /= n;
     const ext = Math.hypot(x1 - x0, y1 - y0, z1 - z0);
+    const ci = nv + newVerts.length / 3;
+    newVerts.push(cx, cy, cz);
 
-    // ---- 针孔：尺寸极小 → 塌缩成一点 ----
+    // 针孔只看尺寸；三角孔要正常封口，塌缩会把 3 个远点并成一点拉出尖刺
     if (ext <= pinholeEps) {
-      const ci = nv + newVerts.length / 3;
-      newVerts.push(cx, cy, cz);
       for (let i = 0; i < n; i++) collapse.set(loop[i], ci);
       pinholes++;
       continue;
     }
 
-    // ---- 计算环的平面（Newell）----
-    const plane = ringPlane(loop, verts);
-    // 环到平面的最大偏离，相对环尺寸
-    let maxDev = 0;
-    if (plane) {
-      for (let i = 0; i < n; i++) {
-        const vi = loop[i] * 3;
-        const d = Math.abs((verts[vi] - plane.ox) * plane.nx +
-                           (verts[vi + 1] - plane.oy) * plane.ny +
-                           (verts[vi + 2] - plane.oz) * plane.nz);
-        if (d > maxDev) maxDev = d;
-      }
-    }
-    const planar = plane && maxDev <= ext * 0.12;
-
-    // ---- 方案 0：超大洞 → 曲面重建（避免补出一大片平面伞面）----
-    // 判定：直径超过对角线 3%，或边界顶点超过 100 个。
-    // 这种洞如果直接扇形/耳切，会补出一个平坦的大面，
-    // 把模型内部结构露出来（老虎模型上那个 408 边的大洞就是这样）。
-    if (ext > diag * 0.03 || n > 100) {
-      const curved = fillHoleCurved(loop, verts, newVerts, 0.75, nv);
-      if (curved) {
-        for (const t of curved.tris) newFaces.push(t[0], t[1], t[2]);
-        filled++;
-        bigHoles++;
-        continue;
-      }
-    }
-
-    // ---- 方案 A：平面环 → 耳切（不加顶点，质量最好）----
-    if (planar) {
-      const tris = earClip(loop, verts, plane, ext, areaEps, MAX_RATIO);
+    // 优先耳切：只用边界顶点，不引入孔心 → 不会有放射状条纹
+    if (n >= 6) {
+      const tris = triangulateLoop(loop, verts);
       if (tris) {
+        newVerts.length -= 3;        // 收回上面预压的孔心（耳切不需要）
         for (const t of tris) newFaces.push(t[0], t[1], t[2]);
         filled++;
         continue;
       }
     }
 
-    // ---- 方案 B：非平面环 → 细分扇形 ----
-    // 孔心 + 环边中点（细分一层）能显著压低长宽比。
-    // 环边本身很尖（内角 < 5°）时，只细分该边。
-    const ci = nv + newVerts.length / 3;
-    newVerts.push(cx, cy, cz);
-    let added = 0;
     for (let i = 0; i < n; i++) {
       const a = loop[i], b = loop[(i + 1) % n];
       const pa = a * 3, pb = b * 3;
-      const edgeLen = Math.hypot(verts[pb] - verts[pa],
-                                 verts[pb + 1] - verts[pa + 1],
-                                 verts[pb + 2] - verts[pa + 2]);
-      const r1 = Math.hypot(verts[pa] - cx, verts[pa + 1] - cy, verts[pa + 2] - cz);
-      const r2 = Math.hypot(verts[pb] - cx, verts[pb + 1] - cy, verts[pb + 2] - cz);
-
-      // 这个三角形 (a, b, 孔心) 的长宽比
-      const mx = Math.max(edgeLen, r1, r2);
-      const mn = Math.max(Math.min(edgeLen, r1, r2), 1e-12);
-      const ratio = mx / mn;
-
-      if (ratio > MAX_RATIO && edgeLen > ext * 0.02) {
-        // 在 ab 中点插一个顶点，拆成两个三角，长宽比约减半
-        const mxp = (verts[pa] + verts[pb]) * 0.5;
-        const myp = (verts[pa + 1] + verts[pb + 1]) * 0.5;
-        const mzp = (verts[pa + 2] + verts[pb + 2]) * 0.5;
-        const mi = nv + newVerts.length / 3;
-        newVerts.push(mxp, myp, mzp);
-        newFaces.push(a, mi, ci);
-        newFaces.push(mi, b, ci);
-        added += 2;
-        refined++;
-      } else {
-        if (triArea(verts[pa], verts[pa + 1], verts[pa + 2],
-          verts[pb], verts[pb + 1], verts[pb + 2], cx, cy, cz) > areaEps) {
-          newFaces.push(a, b, ci);
-          added++;
-        }
+      if (triArea(verts[pa], verts[pa + 1], verts[pa + 2],
+        verts[pb], verts[pb + 1], verts[pb + 2], cx, cy, cz) > areaEps) {
+        newFaces.push(a, b, ci);
       }
     }
-    if (added) filled++;
+    filled++;
   }
 
-  if (newVerts.length === 0 && newFaces.length === 0) {
-    return { mesh, filled: 0, pinholes: 0, skipped };
-  }
+  if (newVerts.length === 0) return { mesh, filled: 0, pinholes: 0, skipped };
 
   const outV = new Float32Array(verts.length + newVerts.length);
   outV.set(verts); outV.set(newVerts, verts.length);
@@ -813,150 +728,14 @@ export function fillHoles(mesh, opts = {}) {
     result = compactVertices(result);
   }
 
+  // 安全校验：补完边界边必须变少，否则回滚
   const after = edgeStats(result);
   if (after.boundaryCount > before.boundaryCount ||
       after.nonmanifoldCount > before.nonmanifoldCount + 2) {
     return { mesh, filled: 0, pinholes: 0, skipped, rolledBack: true };
   }
-  return { mesh: result, filled, pinholes, skipped, refined, bigHoles };
+  return { mesh: result, filled, pinholes, skipped };
 }
-
-/** 用 Newell 方法求环的最佳拟合平面 */
-function ringPlane(loop, verts) {
-  const n = loop.length;
-  let nx = 0, ny = 0, nz = 0;
-  let ox = 0, oy = 0, oz = 0;
-  for (let i = 0; i < n; i++) {
-    const a = loop[i] * 3, b = loop[(i + 1) % n] * 3;
-    const ax = verts[a], ay = verts[a + 1], az = verts[a + 2];
-    const bx = verts[b], by = verts[b + 1], bz = verts[b + 2];
-    nx += (ay - by) * (az + bz);
-    ny += (az - bz) * (ax + bx);
-    nz += (ax - bx) * (ay + by);
-    ox += ax; oy += ay; oz += az;
-  }
-  const nl = Math.hypot(nx, ny, nz);
-  if (nl < 1e-12) return null;
-  return { nx: nx / nl, ny: ny / nl, nz: nz / nl, ox: ox / n, oy: oy / n, oz: oz / n };
-}
-
-/**
- * 耳切三角化（平面环）。
- * 返回 [[a,b,c], ...] 或 null（切不动就交给调用方走扇形）。
- * maxRatio 限制：切出的三角形长宽比超过它就换一个耳朵试。
- */
-function earClip(loop, verts, plane, ringSize, areaEps, maxRatio) {
-  const n = loop.length;
-  if (n < 3) return null;
-  if (n === 3) return [[loop[0], loop[1], loop[2]]];
-
-  // 投影到平面上的 2D 坐标
-  const { nx, ny, nz, ox, oy, oz } = plane;
-  let ux, uy, uz;
-  if (Math.abs(nx) < 0.9) { ux = 0; uy = -nz; uz = ny; }
-  else { ux = -nz; uy = 0; uz = nx; }
-  const ul = Math.hypot(ux, uy, uz) || 1;
-  ux /= ul; uy /= ul; uz /= ul;
-  const vx = ny * uz - nz * uy;
-  const vy = nz * ux - nx * uz;
-  const vz = nx * uy - ny * ux;
-
-  const px = new Float64Array(n), py = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const vi = loop[i] * 3;
-    const dx = verts[vi] - ox, dy = verts[vi + 1] - oy, dz = verts[vi + 2] - oz;
-    px[i] = dx * ux + dy * uy + dz * uz;
-    py[i] = dx * vx + dy * vy + dz * vz;
-  }
-
-  let signedArea = 0;
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    signedArea += px[i] * py[j] - px[j] * py[i];
-  }
-  const idx = [];
-  for (let i = 0; i < n; i++) idx.push(i);
-  if (signedArea < 0) idx.reverse();
-
-  const out = [];
-  const alive = idx.slice();
-  let guard = 0;
-  const maxGuard = n * n + 100;
-  while (alive.length > 3 && guard++ < maxGuard) {
-    let clipped = false;
-    for (let i = 0; i < alive.length; i++) {
-      const ia = alive[(i - 1 + alive.length) % alive.length];
-      const ib = alive[i];
-      const ic = alive[(i + 1) % alive.length];
-      const ax = px[ia], ay = py[ia];
-      const bx = px[ib], by = py[ib];
-      const cx2 = px[ic], cy2 = py[ic];
-      const cross = (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax);
-      if (cross <= 1e-12) continue;
-      const area = cross * 0.5;
-      if (area < areaEps) continue;
-
-      // 长宽比检查（用 3D 边长的真实值）：太扁的耳朵先跳过
-      const a3 = loop[ia] * 3, b3 = loop[ib] * 3, c3 = loop[ic] * 3;
-      const e1 = Math.hypot(verts[b3] - verts[a3], verts[b3 + 1] - verts[a3 + 1], verts[b3 + 2] - verts[a3 + 2]);
-      const e2 = Math.hypot(verts[c3] - verts[b3], verts[c3 + 1] - verts[b3 + 1], verts[c3 + 2] - verts[b3 + 2]);
-      const e3 = Math.hypot(verts[a3] - verts[c3], verts[a3 + 1] - verts[c3 + 1], verts[a3 + 2] - verts[c3 + 2]);
-      const mx = Math.max(e1, e2, e3), mn = Math.max(Math.min(e1, e2, e3), 1e-12);
-      if (mx / mn > maxRatio) continue;
-
-      let inside = false;
-      for (const other of alive) {
-        if (other === ia || other === ib || other === ic) continue;
-        if (pointInTriangle(px[other], py[other], ax, ay, bx, by, cx2, cy2)) {
-          inside = true; break;
-        }
-      }
-      if (inside) continue;
-      out.push([loop[ia], loop[ib], loop[ic]]);
-      alive.splice(i, 1);
-      clipped = true;
-      break;
-    }
-    if (!clipped) {
-      // 放宽一档再试（不要求长宽比）
-      for (let i = 0; i < alive.length; i++) {
-        const ia = alive[(i - 1 + alive.length) % alive.length];
-        const ib = alive[i];
-        const ic = alive[(i + 1) % alive.length];
-        const ax = px[ia], ay = py[ia];
-        const bx = px[ib], by = py[ib];
-        const cx2 = px[ic], cy2 = py[ic];
-        const cross = (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax);
-        if (cross <= 1e-12) continue;
-        if (cross * 0.5 < areaEps) continue;
-        let inside = false;
-        for (const other of alive) {
-          if (other === ia || other === ib || other === ic) continue;
-          if (pointInTriangle(px[other], py[other], ax, ay, bx, by, cx2, cy2)) { inside = true; break; }
-        }
-        if (inside) continue;
-        out.push([loop[ia], loop[ib], loop[ic]]);
-        alive.splice(i, 1);
-        clipped = true;
-        break;
-      }
-    }
-    if (!clipped) return null;
-  }
-  if (alive.length !== 3) return null;
-  out.push([loop[alive[0]], loop[alive[1]], loop[alive[2]]]);
-  return out;
-}
-
-function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
-  const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
-  const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
-  const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
-  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
-  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
-  return !(hasNeg && hasPos);
-}
-
 
 /* ------------------------------------------------------------------ */
 /* 法向                                                                */

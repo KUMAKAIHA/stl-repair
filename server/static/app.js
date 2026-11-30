@@ -23,12 +23,24 @@ const state = {
   worker: null,
   jobId: null,
   busy: false,
+  built: {},              // 几何缓存 { before: {...}, after: {...} }
 };
 
 /* ================= 3D 场景 ================= */
 const canvas = $('#view');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+// 先按 1 倍像素比渲染；加载大模型后再按需调整（见 setRenderQuality）。
+// 2 倍像素比意味着 4 倍像素量，这台机器是软件渲染（无独显），
+// 190 万面时单帧从 300ms 涨到 1.2 秒，切换视图就"卡爆"。
+let renderPixelRatio = 1;
+const setRenderQuality = (fancy) => {
+  const target = fancy ? Math.min(devicePixelRatio, 2) : 1;
+  if (target === renderPixelRatio) return;
+  renderPixelRatio = target;
+  renderer.setPixelRatio(target);
+  resize();
+};
+renderer.setPixelRatio(renderPixelRatio);
 renderer.setClearColor(0x0f1420, 1);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(45, 1, 0.001, 1e6);
@@ -37,35 +49,65 @@ const key = new THREE.DirectionalLight(0xffffff, 2.4); key.position.set(1, 1.4, 
 const rim = new THREE.DirectionalLight(0x7dd3fc, 1.1); rim.position.set(-1.2, -.6, -.8); scene.add(rim);
 const group = new THREE.Group(); scene.add(group);
 const controls = new OrbitControls(camera, canvas);
-controls.enableDamping = true;
-controls.dampingFactor = .08;
+// 关掉惯性阻尼。
+// 开着的话 controls.update() 每帧都会把相机挪一点点 → 触发 change →
+// 请求重绘 → 再 update…，等于永远 60fps 重绘。192 万面（570 万顶点）
+// 在无独显的机器上单帧 200~400ms，主线程被占满，点击切换要等 1.5~2.9 秒。
+// 关掉后画面静止即停，切换视图立刻响应。
+controls.enableDamping = false;
 
 const material = new THREE.MeshStandardMaterial({
   color: 0x8fb4d8, metalness: .16, roughness: .48, side: THREE.DoubleSide,
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
 });
 
+/** 按需渲染控制。resize / 相机 / 内容变化时才重绘。 */
+let needsRender = true;
+const requestRender = () => { needsRender = true; };
+
 function resize() {
   const w = $('#canvasWrap').clientWidth, h = $('#canvasWrap').clientHeight;
   if (!w || !h) return;
   renderer.setSize(w, h, false);
   camera.aspect = w / h; camera.updateProjectionMatrix();
+  requestRender();
 }
 new ResizeObserver(resize).observe($('#canvasWrap'));
 resize();
-(function animate() { requestAnimationFrame(animate); controls.update(); renderer.render(scene, camera); })();
 
-function clearGroup() {
+// 相机移动（拖拽/缩放/惯性）时重绘。
+// 没有这个监听，「按需渲染」会导致拖了模型画面不动。
+controls.addEventListener('change', requestRender);
+
+// 按需渲染循环：静止时不占 CPU。
+// 早先无条件 60fps 重绘，192 万面（570 万顶点）在无独显的机器上单帧
+// 就要 200~400ms，主线程被渲染占满，切换视图要等 1.5~2.9 秒。
+(function loop() {
+  requestAnimationFrame(loop);
+  if (!needsRender) return;      // 静止时完全不渲染
+  needsRender = false;
+  controls.update();
+  renderer.render(scene, camera);
+})();
+function clearGroup(dispose = true) {
   while (group.children.length) {
     const o = group.children.pop();
+    if (!dispose) continue;          // 只从场景移除，几何留作缓存
+    // 缓存里的对象由 disposeEntry 负责释放，这里只处理临时对象
     o.geometry?.dispose();
     if (o.material && o.material !== material) o.material.dispose();
   }
 }
 
 /** 显示一组三角形（扁平 position 数组）+ 可选孔洞边界线 */
-function showTriangles(pos, boundaryPos) {
-  clearGroup();
+/**
+ * 构建一组可渲染对象（网格 + 孔洞边界线），并缓存它的包围盒中心。
+ *
+ * 注意不要每次切换视图都重建：190 万面 = 580 万顶点，
+ * computeVertexNormals + 上传 70MB 缓冲要好几秒，主线程直接卡死。
+ * 这里只在首次构建时算一次，之后切换只是换 group 的子节点。
+ */
+function buildView(pos, boundaryPos) {
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geom.computeVertexNormals();
@@ -76,8 +118,8 @@ function showTriangles(pos, boundaryPos) {
 
   const mesh = new THREE.Mesh(geom, material.clone());
   mesh.material.wireframe = state.wireframe;
-  group.add(mesh);
 
+  let lines = null;
   if (boundaryPos && boundaryPos.length) {
     const bg = new THREE.BufferGeometry();
     const b = new Float32Array(boundaryPos.length);
@@ -87,13 +129,48 @@ function showTriangles(pos, boundaryPos) {
       b[i + 2] = boundaryPos[i + 2] - c.z;
     }
     bg.setAttribute('position', new THREE.BufferAttribute(b, 3));
-    group.add(new THREE.LineSegments(bg, new THREE.LineBasicMaterial({
+    lines = new THREE.LineSegments(bg, new THREE.LineBasicMaterial({
       color: 0xf87171, transparent: true, opacity: .95,
-    })));
+    }));
   }
 
   const size = new THREE.Vector3();
   geom.boundingBox.getSize(size);
+  return { obj: mesh, lines, size: size.clone() };
+}
+
+/**
+ * 显示某个视图。view 是 { pos, boundaryPos }，key 用来缓存（'before' / 'after'）。
+ * 命中缓存时只做一次 group 换节点，毫秒级。
+ */
+function showTriangles(pos, boundaryPos, key) {
+  const cacheKey = key || null;
+
+  if (cacheKey && state.built[cacheKey] && state.built[cacheKey].posRef === pos) {
+    const cached = state.built[cacheKey];
+    clearGroup(false);              // 不销毁几何（还在缓存里）
+    group.add(cached.obj);
+    if (cached.lines) group.add(cached.lines);
+    frameCamera(cached.size);       // 内部会 requestRender()
+    return;
+  }
+
+  const view = buildView(pos, boundaryPos);
+  if (cacheKey) {
+    // 同一个 key 的旧缓存要释放掉，否则内存翻倍
+    const oldEntry = state.built[cacheKey];
+    if (oldEntry) disposeEntry(oldEntry);
+    state.built[cacheKey] = { ...view, posRef: pos };
+  }
+
+  clearGroup(true);
+  group.add(view.obj);
+  if (view.lines) group.add(view.lines);
+  frameCamera(view.size);         // 内部会 requestRender()
+}
+
+/** 按包围盒把相机摆到合适距离 */
+function frameCamera(size) {
   const maxDim = Math.max(size.x, size.y, size.z) || 1;
   const dist = (maxDim / (2 * Math.tan(camera.fov * Math.PI / 360))) * 1.25;
   camera.position.set(dist * .72, dist * .5, dist * .78);
@@ -102,6 +179,14 @@ function showTriangles(pos, boundaryPos) {
   camera.updateProjectionMatrix();
   controls.target.set(0, 0, 0);
   controls.update();
+  requestRender();
+}
+
+function disposeEntry(entry) {
+  entry.obj?.geometry?.dispose();
+  entry.obj?.material?.dispose();
+  entry.lines?.geometry?.dispose();
+  entry.lines?.material?.dispose();
 }
 
 /* ================= 工具 ================= */
@@ -169,7 +254,8 @@ function applyMode(mode) {
   } else {
     $('#dzSub').innerHTML = '支持二进制 / ASCII STL、OBJ（含四边形与多对象），建议 ≤ 300 MB（受浏览器内存限制）';
   }
-  window.localStorage?.setItem('stlrepair-mode', mode);
+  // 保存到 localStorage：下次打开沿用上次选择的模式（默认仍是本地）
+  try { window.localStorage.setItem('stlrepair-mode', mode); } catch (e) { }
 }
 
 /* ================= 本地模式：Worker ================= */
@@ -201,7 +287,7 @@ function onWorkerMessage(e) {
     if (m.which === 'before') {
       state.before = { pos: m.pos, nFaces: m.nFaces };
       $('#workspace').classList.remove('hidden');
-      showTriangles(m.pos);
+      showTriangles(m.pos, null, 'before');
       hideProgress();
       const note = m.simplified
         ? `（预览降采样 ${m.nFaces.toLocaleString()} / ${m.fullFaces.toLocaleString()} 面）`
@@ -210,8 +296,8 @@ function onWorkerMessage(e) {
       $('#workspace').scrollIntoView({ behavior: 'smooth', block: 'start' });
     } else {
       state.after = { pos: m.pos, nFaces: m.nFaces };
-      state.showAfter = true;
-      showTriangles(m.pos);
+      setActiveView('after');
+      showTriangles(m.pos, null, 'after');
       state.busy = false;
       $('#btnRepair').disabled = false;
       $('#btnRepair').textContent = '开始修复';
@@ -219,8 +305,8 @@ function onWorkerMessage(e) {
   } else if (m.type === 'repaired') {
     renderResult(m.diag, m.logs);
     state.after = { pos: m.preview.pos, nFaces: m.preview.nFaces };
-    state.showAfter = true;
-    showTriangles(m.preview.pos);
+    setActiveView('after');                    // 按钮跟着切，别停在「修复前」
+    showTriangles(m.preview.pos, null, 'after');
 
     const stl = new Blob([m.stl], { type: 'model/stl' });
     const base = state.fileName.replace(/\.(stl|obj)$/i, '');
@@ -295,6 +381,11 @@ async function handleFile(file) {
   state.fileSize = fmtBytes(file.size);
   state.before = state.after = state.beforeDiag = state.afterDiag = null;
   state.jobId = null;
+  // 换文件必须清掉几何缓存，否则会显示上一个模型的残留
+  for (const k of Object.keys(state.built)) {
+    disposeEntry(state.built[k]);
+    delete state.built[k];
+  }
   $('#workspace').classList.add('hidden');
   $('#resultCard').classList.add('hidden');
   $('#resultBanner').classList.add('hidden');
@@ -315,40 +406,110 @@ async function handleLocalUpload(file) {
   ensureWorker().postMessage({ type: 'parse', name: file.name, buffer: buf }, [buf]);
 }
 
-async function handleServerUpload(file) {
-  setProgress(10, '上传到服务器…');
-  const fd = new FormData();
-  fd.append('file', file);
-  let meta;
-  try {
-    const res = await fetch('/api/upload', { method: 'POST', body: fd });
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
-    meta = await res.json();
-  } catch (e) {
-    hideProgress();
-    alert('上传失败：' + e.message);
-    return;
-  }
+/**
+ * 上传 + 服务器端解析。
+ *
+ * 三个阶段耗时完全不同，提示必须分开，否则会误导：
+ *   1) 上传：走网络，有真实字节进度（XHR 的 upload.onprogress）
+ *   2) 服务器解析 + 诊断：大头，662MB OBJ 要 40+ 秒，此时网络早已结束
+ *   3) 预览几何：服务器打包二进制并传回
+ * 早先全程只显示"上传到服务器…"，用户在解析阶段等了半分钟还以为在上传。
+ */
+function handleServerUpload(file) {
+  return new Promise((resolve) => {
+    const fd = new FormData();
+    fd.append('file', file);
+
+    const xhr = new XMLHttpRequest();
+    let uploadDone = false;
+
+    const t0 = Date.now();
+    // 解析阶段没有真实进度，用「已用时间」表达，别假装百分比
+    const parseTimer = setInterval(() => {
+      if (!uploadDone) return;
+      const el = ((Date.now() - t0) / 1000).toFixed(0);
+      setProgress(55, `服务器解析与诊断中… 已用 ${el} 秒`);
+    }, 1000);
+
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      const pct = ev.loaded / ev.total;
+      // 上传只占整个流程前 45% 的进度条
+      setProgress(Math.round(pct * 45), `上传中 ${(pct * 100).toFixed(0)}% · ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`);
+      if (pct >= 1) {
+        uploadDone = true;
+        setProgress(48, '上传完成，服务器解析中…');
+      }
+    };
+
+    xhr.onload = () => {
+      clearInterval(parseTimer);
+      if (xhr.status !== 200) {
+        let msg = xhr.statusText;
+        try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (e) { }
+        hideProgress();
+        // 507 = 磁盘空间不足（服务端预判），提示要能让人知道下一步做什么
+        if (xhr.status === 507) {
+          alert('服务器磁盘空间不足\n\n' + msg);
+        } else if (xhr.status === 413) {
+          alert('文件太大\n\n' + msg);
+        } else {
+          alert('上传失败：' + msg);
+        }
+        return resolve(false);
+      }
+      let meta;
+      try {
+        meta = JSON.parse(xhr.responseText);
+      } catch (e) {
+        hideProgress();
+        alert('返回数据解析失败');
+        return resolve(false);
+      }
+      finishServerUpload(meta).then(resolve);
+    };
+
+    xhr.onerror = () => {
+      clearInterval(parseTimer);
+      hideProgress();
+      alert('上传失败：网络错误');
+      resolve(false);
+    };
+
+    xhr.open('POST', '/api/upload');
+    setProgress(2, '准备上传…');
+    xhr.send(fd);
+  });
+}
+
+async function finishServerUpload(meta) {
   state.jobId = meta.id;
   state.beforeDiag = meta.before;
   $('#statsBefore').innerHTML = statRows(meta.before);
   $('#defects').innerHTML = defects(meta.before).map(t => `<li>${t}</li>`).join('');
   $('#workspace').classList.remove('hidden');
-  $('#fileMeta').textContent = `${fmtBytes(meta.size)} · ${meta.format} · ${meta.before.faces.toLocaleString()} 面`;
+  const shallow = meta.before && meta.before.shallow ? ' · 快速诊断' : '';
+  $('#fileMeta').textContent = `${fmtBytes(meta.size)} · ${meta.format} · ${meta.before.faces.toLocaleString()} 面${shallow}`;
 
-  setProgress(60, '加载预览…');
+  setProgress(75, '加载预览…');
   try {
     const res = await fetch(`/api/geometry/${meta.id}?which=before`);
     if (!res.ok) throw new Error('geometry ' + res.status);
     const buf = await res.arrayBuffer();
     const { pos } = decodeGeometry(buf);
-    state.before = { pos, nFaces: pos.length / 9 };
-    showTriangles(pos, decodeBoundary(buf));
+    const nf = pos.length / 9;
+    const bnd = decodeBoundary(buf);
+    state.before = { pos, nFaces: nf, boundaryPos: bnd };
+    showTriangles(pos, bnd, 'before');
+    if (nf < state.beforeDiag.faces) {
+      $('#fileMeta').textContent += ` · 预览 ${nf.toLocaleString()} 面`;
+    }
   } catch (e) {
     console.warn('preview failed', e);
   }
   hideProgress();
   $('#workspace').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  return true;
 }
 
 /** 解码服务端二进制几何：magic(4) nFaces(u32) nLines(u32) + positions + lines */
@@ -397,11 +558,25 @@ async function runRepair() {
   }
 }
 
+// 修复阶段的阶段中文名（与 mesh_repair.py 里的 step() 文案对应）
+const SERVER_STAGES = {
+  '读取文件': '读取文件',
+  '解析文件': '解析文件',
+  '清理重复与退化': '清理重复面 / 退化面',
+  '补洞': '补洞',
+  '修复法向': '修复法向',
+  '清理碎片壳体': '清理碎片壳体',
+  '清理封口产生的退化面': '清理退化面',
+  '体素重建': '体素重建',
+  '平滑': '平滑',
+  '减面': '减面',
+  '导出': '导出文件',
+  '完成': '完成',
+};
+
 async function runServerRepair() {
   const btn = $('#btnRepair');
-  const started = Date.now();
-  let pct = 30;
-  const timer = setInterval(() => { pct = Math.min(pct + 1.5, 92); }, 900);
+  setProgress(18, '提交修复任务…');
 
   try {
     const opts = {
@@ -425,27 +600,44 @@ async function runServerRepair() {
     const final = await pollStatus(state.jobId, (s) => {
       if (s.worker_state === 'queued') {
         const pos = s.queue_position || 1;
-        setProgress(25, `排队中 · 前面还有 ${Math.max(0, pos - 1)} 个任务`);
+        setProgress(20, `排队中 · 前面还有 ${Math.max(0, pos - 1)} 个任务`);
         btn.textContent = `排队中（第 ${pos} 位）`;
-      } else {
-        const el = ((Date.now() - started) / 1000).toFixed(0);
-        setProgress(pct, `服务器修复中… 已用 ${el} 秒`);
-        btn.textContent = `修复中… ${el}s`;
+        return;
       }
+      // 用子进程上报的真实阶段，而不是按时间瞎涨的假进度条
+      const p = s.progress || {};
+      const stage = SERVER_STAGES[p.stage] || p.stage || '服务器启动中';
+      // 「完成」之后还要拉预览，别再让秒数一直涨（看着像卡住了）
+      if (p.stage === '完成' || p.pct >= 100) {
+        setProgress(96, '修复完成，准备预览…');
+        btn.textContent = '完成';
+        return;
+      }
+      const pct = typeof p.pct === 'number' ? Math.max(20, Math.min(95, p.pct)) : 25;
+      const el = p.elapsed != null ? ` · ${Number(p.elapsed).toFixed(0)} 秒`
+        : (s.elapsed != null ? ` · ${Number(s.elapsed).toFixed(0)} 秒` : '');
+      setProgress(pct, `${stage}${el}`);
+      btn.textContent = `${stage}…`;
     });
-    clearInterval(timer);
 
     state.afterDiag = final.after;
     renderResult(final.after, final.logs || []);
-    setProgress(94, '加载修复后预览…');
+    // 修复结果已就绪：立即恢复按钮，别让用户对着"完成"干等预览。
+    // 大模型（190 万面）预览要 20+ 秒，之前按钮一直 disabled、文案还是"完成"，
+    // 看起来像卡死。
+    state.busy = false;
+    btn.disabled = false;
+    btn.textContent = '开始修复';
+    setProgress(94, '修复完成 · 正在生成预览（大模型需 20 秒左右）…');
 
     const res2 = await fetch(`/api/geometry/${state.jobId}?which=after`);
     if (res2.ok) {
       const buf = await res2.arrayBuffer();
       const { pos } = decodeGeometry(buf);
-      state.after = { pos, nFaces: pos.length / 9 };
-      state.showAfter = true;
-      showTriangles(pos, decodeBoundary(buf));
+      const bnd2 = decodeBoundary(buf);
+      state.after = { pos, nFaces: pos.length / 9, boundaryPos: bnd2 };
+      setActiveView('after');
+      showTriangles(pos, bnd2, 'after');
     }
 
     // 日志单独取（status 响应可能不带）
@@ -463,7 +655,6 @@ async function runServerRepair() {
     setProgress(100, `完成 · ${final.after.faces.toLocaleString()} 面`);
     setTimeout(hideProgress, 700);
   } catch (e) {
-    clearInterval(timer);
     hideProgress();
     alert('服务器修复失败：' + e.message);
   } finally {
@@ -519,21 +710,33 @@ drop.addEventListener('drop', (e) => handleFile(e.dataTransfer.files[0]));
 $('#btnRepair').addEventListener('click', runRepair);
 $('#btnWire').addEventListener('click', () => {
   state.wireframe = !state.wireframe;
+  // 当前显示的对象 + 缓存里的对象都要改，否则切回来又变回实心
   group.traverse(o => { if (o.isMesh) o.material.wireframe = state.wireframe; });
+  for (const k of Object.keys(state.built)) {
+    const e = state.built[k];
+    if (e.obj) e.obj.material.wireframe = state.wireframe;
+  }
+  requestRender();
 });
 $('#btnReset').addEventListener('click', () => {
-  if (state.showAfter && state.after) showTriangles(state.after.pos);
-  else if (state.before) showTriangles(state.before.pos);
+  switchView(state.showAfter && state.after ? 'after' : 'before');
 });
-$$('.seg button').forEach(btn => btn.addEventListener('click', () => {
-  const v = btn.dataset.view;
-  if (v === 'after' && !state.after) { alert('请先执行修复'); return; }
-  $$('.seg button').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
+/** 同步「修复前/修复后」按钮的激活态（修复完成后要自动切到「修复后」） */
+function setActiveView(v) {
+  $$('.seg button').forEach(b => b.classList.toggle('active', b.dataset.view === v));
   state.showAfter = v === 'after';
+}
+
+/** 切到指定视图。命中缓存时只换 group 子节点，不会重建几何。 */
+function switchView(v) {
+  if (v === 'after' && !state.after) { alert('请先执行修复'); return; }
   const target = v === 'after' ? state.after : state.before;
-  if (target) showTriangles(target.pos);
-}));
+  if (!target) return;
+  setActiveView(v);
+  showTriangles(target.pos, target.boundaryPos, v);
+}
+
+$$('.seg button').forEach(btn => btn.addEventListener('click', () => switchView(btn.dataset.view)));
 
 $$('#modeSwitch button').forEach(btn => btn.addEventListener('click', async () => {
   if (state.busy) { alert('正在处理中，请稍候再切换模式'); return; }

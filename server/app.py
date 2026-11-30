@@ -20,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 
 import mesh_repair as mr
 import task_runner
+from dedup import content_hash, find_reusable, touch_job
+from progress import read_progress
 
 # 修复在独立子进程池里跑（N 路并行，按模型体量加权防止 OOM）
 _runner = task_runner.runner
@@ -34,7 +36,16 @@ MAX_UPLOAD = int(os.environ.get("STLREPAIR_MAX_UPLOAD", 1024 * 1024 * 1024))  # 
 JOB_TTL = int(os.environ.get("STLREPAIR_TTL", 6 * 3600))                     # 6 小时
 JOB_MAX_COUNT = int(os.environ.get("STLREPAIR_MAX_JOBS", 200))               # 最多保留任务数
 JOB_MAX_BYTES = int(os.environ.get("STLREPAIR_MAX_BYTES", 30 * 1024 ** 3))   # 任务目录总上限 30GB
-DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))     # 低于 5GB 空闲就强制清理
+DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))
+
+# 几何缓存版本号。只要预览参数（尤其 PREVIEW_MAX_FACES）变化，
+# 这个号就必须加一，否则旧缓存会被一直复用 —— 用户看到的就是
+# 「改了参数还是老样子」。之前把预览上限从 80 万提到 200 万时漏了这一步，
+# 老虎躺这类老任务一直返回按 80 万面抽稀的旧缓存，看起来"雷霆大扇面"没消失。
+GEO_CACHE_VERSION = "v2"
+# 子进程（spawn）需要同样的版本号来命名 geometry_after 缓存
+os.environ.setdefault("STLREPAIR_CACHE_VERSION", GEO_CACHE_VERSION)
+
 ALLOWED_EXT = {".stl", ".obj"}
 
 app = FastAPI(
@@ -94,6 +105,27 @@ def new_job() -> str:
     jid = uuid.uuid4().hex[:16]
     job_dir(jid).mkdir(parents=True, exist_ok=True)
     return jid
+
+
+# 目录体积缓存：sm 只读属性，命中的目录不再重复 stat。
+# 大模型任务 400MB / 1000+ 文件时，全量扫描一次要 200ms 以上；
+# 上传和定时清理都会调用，不缓存的话每次都白扫。
+_SIZE_CACHE: Dict[str, tuple] = {}     # path -> (mtime, size)
+_SIZE_TTL = 600.0
+
+
+def _cache_size(path: Path) -> int:
+    key = str(path)
+    try:
+        mtime = path.stat().st_mtime
+    except Exception:
+        return 0
+    hit = _SIZE_CACHE.get(key)
+    if hit and hit[0] == mtime and time.time() - hit[2] < _SIZE_TTL:
+        return hit[1]
+    size = _dir_size(path)
+    _SIZE_CACHE[key] = (mtime, size, time.time())
+    return size
 
 
 def _dir_size(path: Path) -> int:
@@ -159,13 +191,16 @@ def cleanup_old_jobs() -> dict:
         pass
 
     # ②③ 数量 / 总容量
-    def total_size() -> int:
-        return sum(_dir_size(d) for _, d in alive)
+    # 只扫一次盘：之前每删一个就重新 _dir_size() 整个目录，
+    # 任务多时（200 个目录 × 每个几 GB）清理本身要几十秒，还会卡住上传。
+    sizes = {}
+    for _, d in alive:
+        sizes[d.name] = _cache_size(d)
+    total = sum(sizes.values())
 
-    total = total_size() if alive else 0
     while alive and (len(alive) > JOB_MAX_COUNT or total > JOB_MAX_BYTES):
         _, d = alive.pop(0)
-        size = _dir_size(d)
+        size = sizes.pop(d.name, 0)
         drop(d, "overflow")
         total -= size
 
@@ -211,17 +246,30 @@ def count_allowed_ext(filename: str, content: bytes) -> str:
 
 @app.get("/api/health")
 def health():
-    try:
-        fs = shutil.disk_usage(str(DATA))
-        disk = {"total_gb": round(fs.total / 1024 ** 3, 1),
-                "free_gb": round(fs.free / 1024 ** 3, 1)}
-    except Exception:
-        disk = {}
     jobs = 0
     try:
         jobs = sum(1 for d in (DATA / "jobs").iterdir() if d.is_dir())
     except Exception:
         pass
+    try:
+        fs = shutil.disk_usage(str(DATA))
+        jobs_bytes = _cache_size(DATA / "jobs")
+        disk = {
+            "total_gb": round(fs.total / 1024 ** 3, 1),
+            "free_gb": round(fs.free / 1024 ** 3, 1),
+            "used_pct": round((fs.total - fs.free) / fs.total * 100, 1),
+            # 任务目录实际占用 + 平均每个任务多大，运维据此判断还能收几个
+            "jobs_gb": round(jobs_bytes / 1024 ** 3, 2),
+            "avg_job_mb": round(jobs_bytes / max(jobs, 1) / 1024 ** 2, 1),
+            # 按 512MB 安全余量估算还能收几个任务。
+            # 分母取 max(平均任务, 300MB)：实测大模型约 316MB，
+            # 若只用平均值，几个小测试件就会把"还能收多少"夸大成上万。
+            "jobs_room": max(0, int(
+                (fs.free - 512 * 1024 ** 2)
+                // max(jobs_bytes / jobs if jobs else 0, 300 * 1024 ** 2))),
+        }
+    except Exception:
+        disk = {}
     pool = {}
     try:
         pool = _runner.snapshot()
@@ -247,7 +295,11 @@ def admin_cleanup(all: bool = False):
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)):
+    # 先看磁盘：一个任务大约要 4.5 倍原文件大小
+    # （原图 + 修复结果 + 两份预览几何 + npz 缓存）。
+    # 空间不足就先按规则清理，清完还不够就直接拒绝，别让用户白等上传。
     cleanup_old_jobs()
+
     content = await file.read()
     if not content:
         raise HTTPException(400, "文件为空")
@@ -255,6 +307,49 @@ async def upload(file: UploadFile = File(...)):
         raise HTTPException(413, f"文件超过 {MAX_UPLOAD // (1024 * 1024)}MB 上限")
 
     ext = count_allowed_ext(file.filename or "", content)
+
+    # 重复上传检测：同内容 + 同扩展名 → 复用已有任务，不再新建目录。
+    # 一个大模型任务占 ~360MB，重复上传几次就把磁盘吃满（48G 盘只剩 5G）。
+    digest = content_hash(content)
+    reused_id = find_reusable(DATA / "jobs", digest, ext, JOB_TTL)
+    if reused_id:
+        try:
+            meta = read_meta(reused_id)
+            touch_job(job_dir(reused_id))     # 续期
+            meta["reused"] = True
+            meta["reuse_count"] = int(meta.get("reuse_count") or 0) + 1
+            meta["last_reused_at"] = time.time()
+            write_meta(reused_id, meta)
+            print(f"[dedup] 复用任务 {reused_id}（第 {meta['reuse_count']} 次），"
+                  f"内容 {digest}", flush=True)
+            return meta
+        except Exception:
+            pass   # 复用失败就走正常新建
+
+    # 空间预判：一个任务峰值约占原文件 4.5 倍。
+    #
+    # 注意别把 DISK_MIN_FREE 当硬门槛 —— 它只是"清理时该腾出多少余量"的目标，
+    # 一旦 free 本来就低于它（大磁盘常年占满的机器很正常），
+    # 连 5KB 的小文件都会被拒。这里只判断「本次真的放不下」。
+    need = int(len(content) * 4.5)
+    try:
+        fs = shutil.disk_usage(str(DATA))
+        # 留 512MB 缓冲，避免刚好卡在临界点上写完就满
+        hard_floor = 512 * 1024 * 1024
+        if fs.free < need + hard_floor:
+            cleanup_old_jobs()                       # 再清一轮试试
+            fs = shutil.disk_usage(str(DATA))
+            if fs.free < need + hard_floor:
+                raise HTTPException(
+                    507,
+                    f"磁盘空间不足：本次需要约 {need / 1024 ** 3:.1f}GB，"
+                    f"当前只剩 {fs.free / 1024 ** 3:.1f}GB。"
+                    f"请下载已有结果后等待自动清理，或联系管理员")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
     jid = new_job()
     raw_path = job_dir(jid) / f"original{ext}"
     raw_path.write_bytes(content)
@@ -286,7 +381,7 @@ async def upload(file: UploadFile = File(...)):
         def _prewarm() -> None:
             try:
                 blob = mr.geometry_binary(mesh_ref[0], allow_decimate=False)
-                (job_dir(jid) / "geometry_before.bin").write_bytes(blob)
+                (job_dir(jid) / f"geometry_before_{GEO_CACHE_VERSION}.bin").write_bytes(blob)
             except Exception:
                 pass
 
@@ -301,7 +396,7 @@ async def upload(file: UploadFile = File(...)):
         try:
             pv = mr.preview_mesh(mesh)
             blob = mr.geometry_binary(pv, max_faces=mr.PREVIEW_MAX_FACES, allow_decimate=False)
-            (job_dir(jid) / "geometry_before.bin").write_bytes(blob)
+            (job_dir(jid) / f"geometry_before_{GEO_CACHE_VERSION}.bin").write_bytes(blob)
             st["preview_faces"] = len(pv.faces)
         except Exception:
             pass
@@ -317,6 +412,7 @@ async def upload(file: UploadFile = File(...)):
         "before": st,
         "defects_before": mr.defects(st),
         "analyze_seconds": round(time.time() - t0, 2),
+        "sha": digest,
     }
     write_meta(jid, meta)
     return meta
@@ -387,6 +483,13 @@ def repair_status(job_id: str):
         "queue_position": _runner.position(job_id),
         "repair_seconds": meta.get("repair_seconds"),
     }
+
+    # 子进程写的真实阶段进度（排队时没有）
+    prog = read_progress(str(job_dir(job_id)))
+    if prog:
+        out["progress"] = prog
+        if out.get("repair_seconds") is None and prog.get("elapsed"):
+            out["elapsed"] = prog["elapsed"]
 
     # 子进程完成 → 收取 result.json
     if meta.get("status") != "repaired":
@@ -500,8 +603,10 @@ def _cached_geometry(job_id: str, which: str, path: Path) -> bytes:
 
     大模型首次约 50-100 秒（解析 + 减面）；解析结果另存 npz，
     避免重复解析 662MB 的 OBJ。
+
+    缓存文件名带 GEO_CACHE_VERSION，预览参数一变旧缓存自动作废。
     """
-    cache = job_dir(job_id) / f"geometry_{which}.bin"
+    cache = job_dir(job_id) / f"geometry_{which}_{GEO_CACHE_VERSION}.bin"
     if cache.exists() and cache.stat().st_mtime >= path.stat().st_mtime:
         return cache.read_bytes()
     mesh = _cached_mesh(job_id, which, path)

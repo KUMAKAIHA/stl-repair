@@ -30,6 +30,7 @@ echo "==> 同步代码"
 "${SSH[@]}" "mkdir -p $REMOTE/app/static/vendor/addons/controls \
   $REMOTE/app/static/vendor/addons/loaders $REMOTE/data/jobs"
 "${SCP[@]}" server/app.py server/mesh_repair.py server/task_runner.py server/repair_worker.py \
+  server/dedup.py server/progress.py \
   "$HOST:$REMOTE/app/"
 "${SCP[@]}" server/static/index.html server/static/app.js server/static/app.css \
   server/static/meshcore.js server/static/meshparse.js server/static/repair-worker.js \

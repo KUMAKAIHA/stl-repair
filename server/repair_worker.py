@@ -17,6 +17,7 @@ import traceback
 from typing import Dict
 
 import mesh_repair as mr
+from progress import write_progress
 
 
 def init_worker() -> None:
@@ -55,8 +56,13 @@ def run_repair_task(job_id: str, path: str, filename: str,
     if mem_limit_gb > 0:
         _apply_mem_limit(mem_limit_gb)
     t0 = time.time()
+    write_progress(outdir, 2, "读取文件", t0)
+
+    def _on_progress(pct: int, stage: str) -> None:
+        write_progress(outdir, pct, stage, t0)
+
     try:
-        result = mr.repair(path, filename, options)
+        result = mr.repair(path, filename, options, progress=_on_progress)
     except MemoryError:
         payload = {
             "ok": False,
@@ -83,8 +89,9 @@ def run_repair_task(job_id: str, path: str, filename: str,
         if result["obj"]:
             with open(os.path.join(outdir, "repaired.obj"), "wb") as f:
                 f.write(result["obj"])
-        with open(os.path.join(outdir, "preview_after.stl"), "wb") as f:
-            f.write(result["preview"])
+        # 不再写 preview_after.stl：前端只用 geometry_after_*.bin（紧凑二进制），
+        # /api/preview 没有任何调用方。这个文件和完整 STL 一样大（92MB），
+        # 留着纯占盘。
     except Exception as exc:
         payload = {"ok": False, "error": f"写入产物失败：{exc}",
                    "trace": traceback.format_exc()[-2000:],
@@ -92,11 +99,15 @@ def run_repair_task(job_id: str, path: str, filename: str,
         _write_json(os.path.join(outdir, "result.json"), payload)
         return payload
 
-    # 顺手生成「修复后」渲染几何缓存，前端点开即秒显示
+    # 顺手生成「修复后」渲染几何缓存，前端点开即秒显示。
+    # 文件名必须和 app.py 的 GEO_CACHE_VERSION 一致，否则前端读不到、白等一次重算。
+    # 不能 import app（会连带把 FastAPI 整个装起来）：
+    # 版本号由 app.py 写进环境变量，spawn 出来的子进程能继承。
+    GEO_CACHE_VERSION = os.environ.get("STLREPAIR_CACHE_VERSION", "v2")
     try:
         mesh, _ = mr.load_mesh(result["stl"], "repaired.stl")
         blob = mr.geometry_binary(mesh)
-        with open(os.path.join(outdir, "geometry_after.bin"), "wb") as f:
+        with open(os.path.join(outdir, f"geometry_after_{GEO_CACHE_VERSION}.bin"), "wb") as f:
             f.write(blob)
         out["geometry_ready"] = True
     except Exception:
@@ -110,6 +121,7 @@ def run_repair_task(job_id: str, path: str, filename: str,
         "elapsed": result["elapsed"],
         "fixed": result["fixed"],
     })
+    write_progress(outdir, 100, "完成", t0)
     _write_json(os.path.join(outdir, "result.json"), out)
     return out
 

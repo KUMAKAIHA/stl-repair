@@ -31,7 +31,8 @@ fi
 
 echo "==> 应用代码"
 cp "$SRC/server/app.py" "$SRC/server/mesh_repair.py" \
-   "$SRC/server/task_runner.py" "$SRC/server/repair_worker.py" "$APP_DIR/app/"
+   "$SRC/server/task_runner.py" "$SRC/server/repair_worker.py" \
+   "$SRC/server/dedup.py" "$SRC/server/progress.py" "$APP_DIR/app/"
 cp "$SRC/server/static/index.html" "$SRC/server/static/app.js" "$SRC/server/static/app.css" \
    "$SRC/server/static/meshcore.js" "$SRC/server/static/meshparse.js" \
    "$SRC/server/static/repair-worker.js" "$APP_DIR/app/static/"

@@ -10,6 +10,7 @@ echo "==> 同步代码"
 "${SSH[@]}" "mkdir -p /opt/stl-repair/app/static /etc/systemd/system"
 scp -i "$KEY" -P 22022 -o StrictHostKeyChecking=no \
   server/app.py server/mesh_repair.py server/task_runner.py server/repair_worker.py \
+  server/dedup.py server/progress.py \
   "$HOST:/opt/stl-repair/app/" >/dev/null
 scp -i "$KEY" -P 22022 -o StrictHostKeyChecking=no \
   server/static/index.html server/static/app.js server/static/app.css \
