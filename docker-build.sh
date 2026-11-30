@@ -3,12 +3,12 @@
 # 用法：
 #   ./docker-build.sh                    # 只构建本地镜像
 #   ./docker-build.sh --push             # 构建并推送 :latest + :<version>
-#   VERSION=1.0.0 ./docker-build.sh --push
+#   VERSION=1.1.0 ./docker-build.sh --push
 #
 # 需要在目标机器上先 docker login（目标机上已登录 registry）
 set -euo pipefail
 
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.1.0}"
 IMAGE="${IMAGE:-kumakaiha/stl-repair}"
 PUSH=0
 [ "${1:-}" = "--push" ] && PUSH=1
