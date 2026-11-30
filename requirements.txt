@@ -1,0 +1,12 @@
+# 与 202 上实测可用的版本完全对齐（2026-11-30）
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+python-multipart==0.0.34
+trimesh==5.2.2
+numpy==2.5.5
+scipy==1.18.1
+pymeshlab==2025.7.post1
+pymeshfix==0.18.1
+manifold3d==3.5.5
+scikit-image==0.26.0
+charset-normalizer==3.5.3

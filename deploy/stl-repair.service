@@ -1,0 +1,35 @@
+[Unit]
+Description=STL/OBJ Online Mesh Repair
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/stl-repair/app
+Environment=STLREPAIR_DATA=/opt/stl-repair/data
+Environment=STLREPAIR_MAX_UPLOAD=1073741824
+Environment=STLREPAIR_TTL=21600
+Environment=STLREPAIR_MAX_JOBS=200
+Environment=STLREPAIR_MAX_BYTES=32212254720
+Environment=STLREPAIR_MIN_FREE=5368709120
+# 并行度：3 路子进程（16G 内存 / 8 核）
+# 内存预算 10G：3 个 192 万面模型各约 4.05G，合计 12.15G 超预算 → 只并发 2 个 + 1 个排队
+# 想强行 3 个并发大模型就把它调到 13，但要确认机器没别的负载
+Environment=STLREPAIR_WORKERS=3
+Environment=STLREPAIR_MEM_BUDGET_GB=10
+Environment=STLREPAIR_MEM_RESERVE_GB=3.5
+Environment=STLREPAIR_MEM_PER_WORKER=6
+Environment=STLREPAIR_MAX_QUEUE=40
+Environment=STLREPAIR_TASKS_PER_CHILD=25
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/stl-repair/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8095 --workers 1 --proxy-headers --forwarded-allow-ips=*
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/stl-repair/data
+# Web 主进程 + 3 个修复子进程（每个子进程内部再自带 RLIMIT_AS 6G）
+MemoryMax=15G
+
+[Install]
+WantedBy=multi-user.target

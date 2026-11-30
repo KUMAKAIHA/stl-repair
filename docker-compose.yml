@@ -1,0 +1,63 @@
+services:
+  stl-repair:
+    image: kumakaiha/stl-repair:latest
+    # 想本地构建就取消下面两行注释、并注释掉 image
+    # build:
+    #   context: .
+    container_name: stl-repair
+    restart: unless-stopped
+
+    ports:
+      - "${STLREPAIR_PORT:-8095}:8095"
+
+    environment:
+      # ===== 上传与容量 =====
+      # 单文件上传上限（1GB）
+      STLREPAIR_MAX_UPLOAD: "${STLREPAIR_MAX_UPLOAD:-1073741824}"
+      # 任务目录总容量上限（30GB）
+      STLREPAIR_MAX_BYTES: "${STLREPAIR_MAX_BYTES:-32212254720}"
+      # 磁盘剩余下限（5GB），低于此值强制清理
+      STLREPAIR_MIN_FREE: "${STLREPAIR_MIN_FREE:-5368709120}"
+
+      # ===== 文件保留时长 =====
+      # 任务存活秒数（6 小时）
+      STLREPAIR_TTL: "${STLREPAIR_TTL:-21600}"
+      # 最多保留任务数
+      STLREPAIR_MAX_JOBS: "${STLREPAIR_MAX_JOBS:-200}"
+
+      # ===== 并行度与内存 =====
+      # 并行修复进程数
+      STLREPAIR_WORKERS: "${STLREPAIR_WORKERS:-3}"
+      # 并行任务内存预算（GB）
+      STLREPAIR_MEM_BUDGET_GB: "${STLREPAIR_MEM_BUDGET_GB:-10}"
+      # 系统可用内存低于此值时降为 1 路
+      STLREPAIR_MEM_RESERVE_GB: "${STLREPAIR_MEM_RESERVE_GB:-3.5}"
+      # 单子进程地址空间硬上限（GB）
+      STLREPAIR_MEM_HARD_CAP_GB: "${STLREPAIR_MEM_HARD_CAP_GB:-13}"
+      # 排队上限
+      STLREPAIR_MAX_QUEUE: "${STLREPAIR_MAX_QUEUE:-40}"
+      # 子进程跑几个任务后重启
+      STLREPAIR_TASKS_PER_CHILD: "${STLREPAIR_TASKS_PER_CHILD:-25}"
+
+    volumes:
+      # 任务数据（原图/结果/几何缓存），容器重建不丢
+      - stlrepair-data:/data
+
+    # cgroup 总闸：≈ 内存预算 + 4GB（Web 主进程 + 系统开销）
+    mem_limit: "${STLREPAIR_MEM_LIMIT:-14g}"
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  stlrepair-data:

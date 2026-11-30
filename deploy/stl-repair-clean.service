@@ -1,0 +1,7 @@
+[Unit]
+Description=STL Repair job cleanup (TTL / count / size / disk)
+
+[Service]
+Type=oneshot
+# 调用服务端清理接口：同时处理超时、数量、总容量、磁盘余量四类规则
+ExecStart=/usr/bin/curl -sS -X POST 'http://127.0.0.1:8095/api/admin/cleanup'

@@ -1,0 +1,9 @@
+[Unit]
+Description=STL Repair 定时清理（每小时）
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

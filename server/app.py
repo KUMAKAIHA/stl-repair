@@ -1,0 +1,579 @@
+"""STL / OBJ 在线网格修复服务。
+
+启动：uvicorn app:app --host 0.0.0.0 --port 8095
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Dict, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+import mesh_repair as mr
+import task_runner
+
+# 修复在独立子进程池里跑（N 路并行，按模型体量加权防止 OOM）
+_runner = task_runner.runner
+
+BASE = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("STLREPAIR_DATA", "/opt/stl-repair/data"))
+STATIC = BASE / "static"
+DATA.mkdir(parents=True, exist_ok=True)
+(DATA / "jobs").mkdir(parents=True, exist_ok=True)
+
+MAX_UPLOAD = int(os.environ.get("STLREPAIR_MAX_UPLOAD", 1024 * 1024 * 1024))  # 1GB
+JOB_TTL = int(os.environ.get("STLREPAIR_TTL", 6 * 3600))                     # 6 小时
+JOB_MAX_COUNT = int(os.environ.get("STLREPAIR_MAX_JOBS", 200))               # 最多保留任务数
+JOB_MAX_BYTES = int(os.environ.get("STLREPAIR_MAX_BYTES", 30 * 1024 ** 3))   # 任务目录总上限 30GB
+DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))     # 低于 5GB 空闲就强制清理
+ALLOWED_EXT = {".stl", ".obj"}
+
+app = FastAPI(
+    title="STL/OBJ 在线修复",
+    docs_url="/api/docs",
+    redoc_url=None,
+    # 上传上限 1GB；Starlette 默认 multipart 只留 1MB 在内存里，其余落临时文件
+    max_body_size=MAX_UPLOAD + 64 * 1024 * 1024,
+)
+
+
+@app.on_event("startup")
+def _start_pool() -> None:
+    """服务启动即拉起 worker 池，避免首个任务等进程冷启动。"""
+    try:
+        _runner.start()
+    except Exception:
+        pass
+
+
+@app.on_event("shutdown")
+def _stop_pool() -> None:
+    try:
+        _runner.shutdown()
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# 任务存储
+# --------------------------------------------------------------------------
+
+def job_dir(job_id: str) -> Path:
+    return DATA / "jobs" / job_id
+
+
+def job_meta_path(job_id: str) -> Path:
+    return job_dir(job_id) / "meta.json"
+
+
+def read_meta(job_id: str) -> Dict:
+    p = job_meta_path(job_id)
+    if not p.exists():
+        raise HTTPException(404, "任务不存在或已过期")
+    with p.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_meta(job_id: str, meta: Dict) -> None:
+    tmp = job_meta_path(job_id).with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    tmp.replace(job_meta_path(job_id))
+
+
+def new_job() -> str:
+    jid = uuid.uuid4().hex[:16]
+    job_dir(jid).mkdir(parents=True, exist_ok=True)
+    return jid
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for p in path.rglob("*"):
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+        except Exception:
+            pass
+    return total
+
+
+def cleanup_old_jobs() -> dict:
+    """自动清理：① 超时（默认 6h）② 超过任务数上限 ③ 超过目录总容量
+    ④ 磁盘剩余空间低于阈值时强制清理最老的。返回清理统计。"""
+    now = time.time()
+    root = DATA / "jobs"
+    stats = {"expired": 0, "overflow": 0, "bytes_freed": 0}
+    if not root.exists():
+        return stats
+
+    jobs = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        try:
+            st = d.stat()
+            jobs.append((st.st_mtime, d))
+        except Exception:
+            pass
+    # 老 → 新
+    jobs.sort(key=lambda x: x[0])
+
+    def drop(d: Path, reason: str) -> None:
+        try:
+            size = _dir_size(d)
+            shutil.rmtree(d, ignore_errors=True)
+            stats["bytes_freed"] += size
+            if reason == "expired":
+                stats["expired"] += 1
+            else:
+                stats["overflow"] += 1
+        except Exception:
+            pass
+
+    # ① TTL
+    alive = []
+    for mtime, d in jobs:
+        if now - mtime > JOB_TTL:
+            drop(d, "expired")
+        else:
+            alive.append((mtime, d))
+
+    # ④ 磁盘剩余过低：从最老的开始删，留出余量
+    try:
+        fs = shutil.disk_usage(str(DATA))
+        while fs.free < DISK_MIN_FREE and len(alive) > 1:
+            _, d = alive.pop(0)
+            drop(d, "overflow")
+            fs = shutil.disk_usage(str(DATA))
+    except Exception:
+        pass
+
+    # ②③ 数量 / 总容量
+    def total_size() -> int:
+        return sum(_dir_size(d) for _, d in alive)
+
+    total = total_size() if alive else 0
+    while alive and (len(alive) > JOB_MAX_COUNT or total > JOB_MAX_BYTES):
+        _, d = alive.pop(0)
+        size = _dir_size(d)
+        drop(d, "overflow")
+        total -= size
+
+    return stats
+
+
+def cleanup_all() -> dict:
+    """清空全部任务数据（运维接口用）。"""
+    stats = {"removed": 0, "bytes_freed": 0}
+    root = DATA / "jobs"
+    if not root.exists():
+        return stats
+    for d in list(root.iterdir()):
+        if d.is_dir():
+            size = _dir_size(d)
+            shutil.rmtree(d, ignore_errors=True)
+            stats["removed"] += 1
+            stats["bytes_freed"] += size
+    return stats
+
+
+def count_allowed_ext(filename: str, content: bytes) -> str:
+    ext = Path(filename or "").suffix.lower()
+    if ext in ALLOWED_EXT:
+        return ext
+    # 没扩展名/扩展名不对时按内容判断
+    if len(content) > 84:
+        n = int.from_bytes(content[80:84], "little")
+        if n > 0 and 84 + n * 50 <= len(content):
+            return ".stl"
+    head = content[:2048].lstrip()
+    if head[:5].lower() == b"solid" or head[:6].lower() == b"facet ":
+        return ".stl"
+    txt = content[:4096].decode("utf-8", "ignore")
+    if any(ln.lstrip().startswith(("v ", "f ", "o ", "g ")) for ln in txt.splitlines()):
+        return ".obj"
+    raise HTTPException(400, "仅支持 .stl / .obj 文件（无法从内容判断格式）")
+
+
+# --------------------------------------------------------------------------
+# API
+# --------------------------------------------------------------------------
+
+@app.get("/api/health")
+def health():
+    try:
+        fs = shutil.disk_usage(str(DATA))
+        disk = {"total_gb": round(fs.total / 1024 ** 3, 1),
+                "free_gb": round(fs.free / 1024 ** 3, 1)}
+    except Exception:
+        disk = {}
+    jobs = 0
+    try:
+        jobs = sum(1 for d in (DATA / "jobs").iterdir() if d.is_dir())
+    except Exception:
+        pass
+    pool = {}
+    try:
+        pool = _runner.snapshot()
+    except Exception:
+        pass
+    return {"ok": True, "meshlab": mr.HAS_MESHLAB, "meshfix": mr.HAS_MESHFIX,
+            "max_upload_mb": MAX_UPLOAD // (1024 * 1024),
+            "ttl_hours": JOB_TTL / 3600, "jobs": jobs,
+            "max_jobs": JOB_MAX_COUNT, "disk": disk, "pool": pool}
+
+
+@app.post("/api/admin/cleanup")
+def admin_cleanup(all: bool = False):
+    """手动触发清理。all=true 清空全部任务。"""
+    res = cleanup_all() if all else cleanup_old_jobs()
+    try:
+        fs = shutil.disk_usage(str(DATA))
+        res["free_gb"] = round(fs.free / 1024 ** 3, 1)
+    except Exception:
+        pass
+    return res
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...)):
+    cleanup_old_jobs()
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "文件为空")
+    if len(content) > MAX_UPLOAD:
+        raise HTTPException(413, f"文件超过 {MAX_UPLOAD // (1024 * 1024)}MB 上限")
+
+    ext = count_allowed_ext(file.filename or "", content)
+    jid = new_job()
+    raw_path = job_dir(jid) / f"original{ext}"
+    raw_path.write_bytes(content)
+
+    t0 = time.time()
+    try:
+        mesh, fmt = mr.load_mesh(content, file.filename or f"upload{ext}", enforce_limit=False)
+    except mr.RepairError as exc:
+        shutil.rmtree(job_dir(jid), ignore_errors=True)
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # 解析异常统一转 400
+        shutil.rmtree(job_dir(jid), ignore_errors=True)
+        raise HTTPException(400, f"解析失败：{exc}")
+
+    # 大模型（>80万面）只用浅统计：is_watertight/volume/body_count 各要好几秒。
+    # 小模型保留完整诊断（含体积、壳体数、自交检测）。
+    if len(mesh.faces) > mr.PREVIEW_MAX_FACES:
+        st = mr.stats(mesh, deep=False)
+        st["shallow"] = True
+    else:
+        st = mr.stats(mesh)
+
+    # 预览几何预热：
+    #  - 不超限：后台线程直接打包（纯 numpy，安全）
+    #  - 超限：需要 pymeshlab 减面，不能在线程里跑，改为同步做（聚类 8 秒可接受）
+    #    这样用户一进工作区就有图，不用等 40+ 秒
+    mesh_ref = [mesh]
+    if len(mesh.faces) <= mr.PREVIEW_MAX_FACES:
+        def _prewarm() -> None:
+            try:
+                blob = mr.geometry_binary(mesh_ref[0], allow_decimate=False)
+                (job_dir(jid) / "geometry_before.bin").write_bytes(blob)
+            except Exception:
+                pass
+
+        try:
+            import threading as _th
+            _th.Thread(target=_prewarm, daemon=True).start()
+        except Exception:
+            pass
+    else:
+        # 主线程减面 + 打包（pymeshlab 必须主线程）。
+        # 注意：先减面一次，再用 allow_decimate=False 打包，避免 geometry_binary 内部重复减面。
+        try:
+            pv = mr.preview_mesh(mesh)
+            blob = mr.geometry_binary(pv, max_faces=mr.PREVIEW_MAX_FACES, allow_decimate=False)
+            (job_dir(jid) / "geometry_before.bin").write_bytes(blob)
+            st["preview_faces"] = len(pv.faces)
+        except Exception:
+            pass
+
+    meta = {
+        "id": jid,
+        "filename": file.filename or f"model{ext}",
+        "ext": ext,
+        "format": fmt,
+        "size": len(content),
+        "created": time.time(),
+        "status": "uploaded",
+        "before": st,
+        "defects_before": mr.defects(st),
+        "analyze_seconds": round(time.time() - t0, 2),
+    }
+    write_meta(jid, meta)
+    return meta
+
+
+@app.post("/api/repair/{job_id}")
+def repair(job_id: str, options: str = Form("{}")):
+    """提交修复任务（异步）。立即返回，用 /api/repair/{id}/status 轮询进度。"""
+    meta = read_meta(job_id)
+    if meta.get("status") == "repaired":
+        resp = dict(meta)
+        resp.pop("logs", None)
+        return resp
+    if _runner.state(job_id) in ("queued", "running"):
+        return {"id": job_id, "status": "accepted",
+                "queue_position": _runner.position(job_id),
+                "worker_state": _runner.state(job_id)}
+
+    try:
+        opts = json.loads(options or "{}")
+        if not isinstance(opts, dict):
+            opts = {}
+    except Exception:
+        opts = {}
+
+    raw = job_dir(job_id) / f"original{meta['ext']}"
+    if not raw.exists():
+        raise HTTPException(410, "原始文件已不存在")
+
+    faces = int((meta.get("before") or {}).get("faces") or 0)
+    mem_gb = task_runner.estimate_peak_gb(int(meta.get("size") or 0), faces)
+    outdir = str(job_dir(job_id))
+    try:
+        queued = _runner.submit(
+            job_id,
+            (str(raw), meta["filename"], opts, outdir),
+            input_bytes=int(meta.get("size") or 0),
+            faces=faces,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(429, str(exc))
+
+    meta.update({"status": "queued", "options": opts, "queued_at": time.time(),
+                 "mem_estimate_gb": mem_gb})
+    write_meta(job_id, meta)
+    return {"id": job_id, "status": "accepted",
+            "queue_position": queued.get("position", 1),
+            "mem_gb": queued.get("mem_gb"),
+            "workers": queued.get("workers"),
+            "worker_state": "queued"}
+
+
+@app.get("/api/repair/{job_id}/status")
+def repair_status(job_id: str):
+    """查询修复进度：worker 状态 + 排队位次 + 结果（完成后）。
+
+    worker 子进程会把结果写进 job/result.json，这里读到即落库（幂等）。
+    """
+    meta = read_meta(job_id)
+    st = _runner.state(job_id)
+    if st == "unknown" and meta.get("status") == "repaired":
+        st = "done"
+
+    out = {
+        "id": job_id,
+        "status": meta.get("status"),
+        "worker_state": st,
+        "queue_position": _runner.position(job_id),
+        "repair_seconds": meta.get("repair_seconds"),
+    }
+
+    # 子进程完成 → 收取 result.json
+    if meta.get("status") != "repaired":
+        res = _read_result(job_id)
+        if res is not None:
+            if res.get("ok"):
+                meta.update({
+                    "status": "repaired",
+                    "after": res.get("after"),
+                    "defects_after": res.get("defects_after"),
+                    "logs": res.get("logs", []),
+                    "repair_seconds": res.get("elapsed"),
+                    "fixed": res.get("fixed"),
+                    "repaired_at": time.time(),
+                    "geometry_ready": res.get("geometry_ready", False),
+                })
+                # 大模型没有预生成 OBJ：清掉旧的，让下载接口按需转
+                obj_path = job_dir(job_id) / "repaired.obj"
+                if not obj_path.exists():
+                    pass
+                write_meta(job_id, meta)
+                st = "done"
+            else:
+                meta.update({
+                    "status": "failed",
+                    "error": res.get("error"),
+                    "error_trace": res.get("trace"),
+                    "repair_seconds": res.get("elapsed"),
+                })
+                write_meta(job_id, meta)
+                st = "error"
+
+    out["worker_state"] = st
+    if meta.get("status") == "repaired":
+        out.update({
+            "status": "repaired",
+            "after": meta.get("after"),
+            "defects_after": meta.get("defects_after"),
+            "fixed": meta.get("fixed"),
+            "before": meta.get("before"),
+            "defects_before": meta.get("defects_before"),
+            "repair_seconds": meta.get("repair_seconds"),
+        })
+    elif st == "error":
+        out["error"] = meta.get("error") or "修复失败"
+        out["trace"] = (meta.get("error_trace") or "")[-1500:]
+    return out
+
+
+def _read_result(job_id: str) -> Optional[Dict]:
+    p = job_dir(job_id) / "result.json"
+    if not p.exists():
+        return None
+    try:
+        with p.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        # 可能正在写：稍后重试
+        return None
+
+
+@app.post("/api/repair/{job_id}/collect")
+def repair_collect(job_id: str):
+    """兼容接口：等价于查询一次 status（会顺带落库）。"""
+    return repair_status(job_id)
+
+
+@app.get("/api/pool")
+def pool_status():
+    return _runner.snapshot()
+
+
+@app.get("/api/job/{job_id}")
+def get_job(job_id: str):
+    meta = read_meta(job_id)
+    meta.pop("logs", None)
+    return meta
+
+
+@app.get("/api/logs/{job_id}")
+def get_logs(job_id: str):
+    return {"logs": read_meta(job_id).get("logs", [])}
+
+
+@app.get("/api/download/{job_id}")
+def download(job_id: str, fmt: str = "stl"):
+    meta = read_meta(job_id)
+    if meta.get("status") != "repaired":
+        raise HTTPException(409, "尚未完成修复")
+    fmt = fmt.lower()
+    if fmt not in ("stl", "obj"):
+        raise HTTPException(400, "fmt 只能是 stl 或 obj")
+    path = job_dir(job_id) / f"repaired.{fmt}"
+    if not path.exists():
+        # 大模型未预生成 OBJ：此时按需转换
+        stl_path = job_dir(job_id) / "repaired.stl"
+        if fmt != "obj" or not stl_path.exists():
+            raise HTTPException(404, "文件不存在")
+        try:
+            mesh, _ = mr.load_mesh(stl_path.read_bytes(), "repaired.stl")
+            path.write_bytes(mr.export_obj(mesh))
+        except Exception as exc:
+            raise HTTPException(500, f"OBJ 转换失败：{exc}")
+    stem = Path(meta["filename"]).stem or "model"
+    return FileResponse(path, media_type="application/octet-stream",
+                        filename=f"{stem}_repaired.{fmt}")
+
+
+def _cached_geometry(job_id: str, which: str, path: Path) -> bytes:
+    """几何数据缓存到磁盘，之后直接秒回。
+
+    大模型首次约 50-100 秒（解析 + 减面）；解析结果另存 npz，
+    避免重复解析 662MB 的 OBJ。
+    """
+    cache = job_dir(job_id) / f"geometry_{which}.bin"
+    if cache.exists() and cache.stat().st_mtime >= path.stat().st_mtime:
+        return cache.read_bytes()
+    mesh = _cached_mesh(job_id, which, path)
+    blob = mr.geometry_binary(mesh)
+    try:
+        cache.write_bytes(blob)
+    except Exception:
+        pass
+    return blob
+
+
+def _cached_mesh(job_id: str, which: str, path: Path) -> "mr.trimesh.Trimesh":
+    """把解析后的网格缓存成 npz，避免重复解析大文件（662MB OBJ 解析要 43s）。"""
+    import numpy as np
+    npz = job_dir(job_id) / f"mesh_{which}.npz"
+    if npz.exists() and npz.stat().st_mtime >= path.stat().st_mtime:
+        try:
+            with np.load(npz) as d:
+                return mr.trimesh.Trimesh(vertices=d["v"], faces=d["f"].astype(np.int64),
+                                          process=False)
+        except Exception:
+            pass
+    mesh, _ = mr.load_mesh(path.read_bytes(), path.name)
+    try:
+        np.savez(npz, v=np.asarray(mesh.vertices, dtype=np.float64),
+                 f=np.asarray(mesh.faces, dtype=np.int32))
+    except Exception:
+        pass
+    return mesh
+
+
+@app.get("/api/geometry/{job_id}")
+def geometry(job_id: str, which: str = "before", fmt: str = "bin"):
+    """返回可直接渲染的几何。fmt=bin（默认，紧凑二进制）/ json（兼容）"""
+    meta = read_meta(job_id)
+    which = "after" if which == "after" else "before"
+    if which == "after" and meta.get("status") != "repaired":
+        raise HTTPException(409, "尚未完成修复")
+    path = job_dir(job_id) / (f"original{meta['ext']}" if which == "before" else "repaired.stl")
+    if not path.exists():
+        raise HTTPException(404, "文件不存在")
+    if fmt == "json":
+        try:
+            mesh, _ = mr.load_mesh(path.read_bytes(), path.name)
+        except mr.RepairError as exc:
+            raise HTTPException(400, str(exc))
+        data = mr.geometry_json(mesh)
+        data["defects"] = mr.defects(mr.stats(mesh, deep=False))
+        return JSONResponse(data)
+    try:
+        blob = _cached_geometry(job_id, which, path)
+    except mr.RepairError as exc:
+        raise HTTPException(400, str(exc))
+    return Response(blob, media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/preview/{job_id}")
+def preview(job_id: str, which: str = "after"):
+    read_meta(job_id)
+    name = "preview_after.stl" if which == "after" else "preview_before.stl"
+    path = job_dir(job_id) / name
+    if not path.exists():
+        raise HTTPException(404, "预览不存在")
+    return Response(path.read_bytes(), media_type="model/stl",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    p = STATIC / "index.html"
+    return HTMLResponse(p.read_text(encoding="utf-8"))
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")

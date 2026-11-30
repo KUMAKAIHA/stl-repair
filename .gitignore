@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+env/
+
+# 测试产物与截图
+shots/
+tools/testdata/
+*.zip
+
+# 本地缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.vscode/
+.idea/
+
+# 数据目录（容器/本地运行时会生成）
+data/
