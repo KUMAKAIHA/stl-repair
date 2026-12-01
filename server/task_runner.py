@@ -26,6 +26,10 @@ DEFAULT_WORKERS = max(1, int(os.environ.get("STLREPAIR_WORKERS", "3")))
 MAX_QUEUE = max(0, int(os.environ.get("STLREPAIR_MAX_QUEUE", "40")))
 MEM_BUDGET_GB = float(os.environ.get("STLREPAIR_MEM_BUDGET_GB", "10"))
 MEM_RESERVE_GB = float(os.environ.get("STLREPAIR_MEM_RESERVE_GB", "3.5"))
+# 单个子进程的地址空间上限。204/208 这类小内存机器必须调低，
+# 否则 RLIMIT_AS 设得比物理内存还大，进程会在 OOM 前被内核杀掉，
+# 报错信息还显示成 MemoryError（看不出真正原因）。
+MEM_HARD_CAP_GB = float(os.environ.get("STLREPAIR_MEM_HARD_CAP_GB", "13"))
 
 
 def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
@@ -137,7 +141,7 @@ class TaskRunner:
             try:
                 # args = (path, filename, options, outdir)；mem_limit 单独传
                 fut = self._pool.submit(repair_worker.run_repair_task, job_id, *args,
-                                        mem_limit_gb=min(mem_gb + 2.0, 13.0))
+                                        mem_limit_gb=min(mem_gb + 2.0, MEM_HARD_CAP_GB))
             except Exception as exc:
                 with self._cv:
                     self._running.pop(job_id, None)

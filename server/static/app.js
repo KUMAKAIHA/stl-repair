@@ -374,8 +374,14 @@ function renderResult(d, logs) {
 
 /* ================= 文件处理 ================= */
 async function handleFile(file) {
-  if (!file || state.busy) return;
-  if (!/\.(stl|obj)$/i.test(file.name)) { alert('只支持 .stl / .obj'); return; }
+  // 关键：每次处理完都清空 input.value。
+  // 否则用户连续选同一个文件时，<input type=file> 的 value 没变，
+  // change 事件不会触发 —— 表现就是"第二次点选择文件毫无反应"。
+  const inputEl = $('#fileInput');
+  const resetInput = () => { try { inputEl.value = ''; } catch (e) { } };
+
+  if (!file || state.busy) { resetInput(); return; }
+  if (!/\.(stl|obj)$/i.test(file.name)) { alert('只支持 .stl / .obj'); resetInput(); return; }
 
   state.fileName = file.name;
   state.fileSize = fmtBytes(file.size);
@@ -393,10 +399,14 @@ async function handleFile(file) {
   $('#fileMeta').textContent = fmtBytes(file.size);
   setProgress(4, '读取文件…');
 
-  if (state.mode === 'server') {
-    await handleServerUpload(file);
-  } else {
-    await handleLocalUpload(file);
+  try {
+    if (state.mode === 'server') {
+      await handleServerUpload(file);
+    } else {
+      await handleLocalUpload(file);
+    }
+  } finally {
+    resetInput();          // 允许再次选择同一个文件
   }
 }
 
