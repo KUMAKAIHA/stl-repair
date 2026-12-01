@@ -4,7 +4,8 @@
 额外支持 **OBJ**（Formware 只收 STL）。
 
 - GitHub：**https://github.com/KUMAKAIHA/stl-repair**
-- Docker Hub：**`kumakaiha/stl-repair:latest`**（当前 1.1.0）
+- Docker Hub：**`kumakaiha/stl-repair:latest`**（当前 1.1.1）
+- 部署地址：**http://127.0.0.1:8095/**
 
 **一个页面，两种模式：**
 
