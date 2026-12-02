@@ -22,7 +22,7 @@ fs.mkdirSync(path.dirname(SHOT('x.png')), { recursive: true });
   await page.screenshot({ path: SHOT('01-home.png'), fullPage: false });
 
   // 健康模型
-  const file = process.argv[2] || './tools/testdata/messy.stl';
+  const file = process.argv[2] || path.join(__dirname, 'testdata', 'messy.stl');
   console.log('upload', file);
   await page.setInputFiles('#fileInput', file);
   await page.waitForSelector('#workspace:not(.hidden)', { timeout: 120000 });

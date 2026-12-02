@@ -2,7 +2,7 @@
 const { chromium } = require('playwright');
 const path = require('path');
 
-const BASE = 'http://127.0.0.1:8095/';
+const BASE = process.env.BASE || 'http://127.0.0.1:8095/';
 const FILE = process.argv[2] || 'stlrepair/tools/testdata/messy.stl';
 
 (async () => {

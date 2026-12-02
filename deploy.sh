@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
-# 把本地 stlrepair/ 同步到部署服务器（代码 + 前端 + vendor 检查）
-# 用法: ./deploy.sh
+# 把本地代码同步到已部署的服务器（含 systemd 服务）
+#
+# 用法：
+#   DEPLOY_HOST=user@server DEPLOY_KEY=~/.ssh/id_rsa ./deploy.sh
+#
+# 所有连接信息都通过环境变量提供，仓库里不保存任何主机名、IP、密钥路径。
 set -euo pipefail
 
-KEY="~/.ssh/id_rsa"
-HOST="user@deploy-host"
-PORT="22022"
-REMOTE="/opt/stl-repair"
+: "${DEPLOY_HOST:?请设置 DEPLOY_HOST，例如 DEPLOY_HOST=user@192.0.2.10}"
+DEPLOY_KEY="${DEPLOY_KEY:-}"
+DEPLOY_PORT="${DEPLOY_PORT:-22}"
+REMOTE="${DEPLOY_REMOTE:-/opt/stl-repair}"
 LOCAL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-SSH=(ssh -i "$KEY" -p "$PORT" -o StrictHostKeyChecking=no "$HOST")
-SCP=(scp -i "$KEY" -P "$PORT" -o StrictHostKeyChecking=no)
+SSH_OPTS=(-p "$DEPLOY_PORT" -o StrictHostKeyChecking=accept-new)
+SCP_OPTS=(-P "$DEPLOY_PORT" -o StrictHostKeyChecking=accept-new)
+if [ -n "$DEPLOY_KEY" ]; then
+  SSH_OPTS+=(-i "$DEPLOY_KEY")
+  SCP_OPTS+=(-i "$DEPLOY_KEY")
+fi
+SSH=(ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST")
+SCP=(scp "${SCP_OPTS[@]}")
 
 echo "==> 语法检查"
 python - <<'PY'
 import ast
 for f in ("server/app.py", "server/mesh_repair.py",
-          "server/task_runner.py", "server/repair_worker.py"):
+          "server/task_runner.py", "server/repair_worker.py",
+          "server/dedup.py", "server/progress.py"):
     ast.parse(open(f, encoding="utf-8").read())
 print("python ok")
 PY
@@ -31,10 +42,10 @@ echo "==> 同步代码"
   $REMOTE/app/static/vendor/addons/loaders $REMOTE/data/jobs"
 "${SCP[@]}" server/app.py server/mesh_repair.py server/task_runner.py server/repair_worker.py \
   server/dedup.py server/progress.py \
-  "$HOST:$REMOTE/app/"
+  "$DEPLOY_HOST:$REMOTE/app/"
 "${SCP[@]}" server/static/index.html server/static/app.js server/static/app.css \
   server/static/meshcore.js server/static/meshparse.js server/static/repair-worker.js \
-  "$HOST:$REMOTE/app/static/"
+  "$DEPLOY_HOST:$REMOTE/app/static/"
 
 echo "==> 校验前端 vendor 与本地模块"
 "${SSH[@]}" "ls $REMOTE/app/static/vendor/three.module.js \

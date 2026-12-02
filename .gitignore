@@ -23,3 +23,11 @@ Thumbs.db
 
 # 数据目录（容器/本地运行时会生成）
 data/
+
+# 凭据与本地配置：绝不入库
+secrets/
+*.pem
+*.key
+id_rsa*
+.env
+.env.*
