@@ -14,7 +14,7 @@ import os
 import struct
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import trimesh
@@ -752,6 +752,9 @@ DEFAULT_OPTIONS = {
     "keep_largest_only": False,
     "voxel_remesh": False,
     "voxel_pitch": 0.0,
+    # 碎裂几何兜底：常规补洞修不好时自动体素重建
+    "auto_voxel": False,   # 仅保留兼容，不再自动重建
+    "voxel_max_faces": 600000,
     "decimate_to": 0,
     "smooth_iters": 0,
 }
@@ -991,6 +994,127 @@ def _remove_small_bodies(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str],
     return m
 
 
+def _severity(mesh: trimesh.Trimesh) -> Dict[str, float]:
+    """量化「碎裂程度」，用于判断是否值得走体素重建。
+
+    补洞算法对「少量缺面」有效，对「碎裂成上百块」无效。
+    这两个指标能把两类问题区分开：
+
+      loop_len_max   最大边界环的边长数 —— 真孔洞通常很长（几十~几百）
+      parts          连通分量数        —— 碎裂模型会有几十上百个
+    """
+    out = {"boundary": 0, "nonmanifold": 0, "parts": 1, "loop_len_max": 0,
+           "loop_span_ratio": 0.0, "faces": len(mesh.faces)}
+    try:
+        uni, cnt = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+        out["boundary"] = int((cnt == 1).sum())
+        out["nonmanifold"] = int((cnt > 2).sum())
+        bnd = uni[cnt == 1]
+    except Exception:
+        return out
+
+    try:
+        out["parts"] = len(mesh.split(only_watertight=False))
+    except Exception:
+        pass
+
+    if len(bnd):
+        # 找最大边界环的长度与几何跨度
+        from collections import defaultdict
+        adj = defaultdict(list)
+        for a, b in bnd:
+            adj[int(a)].append(int(b))
+            adj[int(b)].append(int(a))
+        seen = set()
+        best = []
+        for start in adj:
+            if start in seen:
+                continue
+            stack, comp = [start], []
+            while stack:
+                v = stack.pop()
+                if v in seen:
+                    continue
+                seen.add(v)
+                comp.append(v)
+                for nb in adj[v]:
+                    if nb not in seen:
+                        stack.append(nb)
+            if len(comp) > len(best):
+                best = comp
+        out["loop_len_max"] = len(best)
+        if best:
+            pts = np.asarray(mesh.vertices)[best]
+            span = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
+            diag = float(np.linalg.norm(mesh.extents)) or 1.0
+            out["loop_span_ratio"] = span / diag
+    return out
+
+
+def _should_voxel_fallback(mesh: trimesh.Trimesh, sev: Dict[str, float],
+                           log: Callable[[str], None]) -> bool:
+    """判断是否该走体素重建。
+
+    判定为「碎裂几何」的特征（实测那个 OBJ 全中）：
+      · 连通分量 > 8            → 碎成很多块
+      · 或 非流形边 > 面数/2000 → 大量拓扑垃圾
+      · 且 最大洞跨度很小（< 直径 5%）→ 说明不是真孔洞，是碎片缝隙
+    """
+    parts = sev.get("parts", 1)
+    nonman = sev.get("nonmanifold", 0)
+    span = sev.get("loop_span_ratio", 0.0)
+    # sev 来自「修复前」的模型，面数也要用同一个来源，否则阈值不可比
+    nf = max(int(sev.get("faces") or 0), len(mesh.faces), 1)
+
+    fragmented = parts > 8
+    trashy = nonman > nf / 2000.0
+    small_holes = span < 0.05
+
+    if (fragmented or trashy) and small_holes:
+        log(f"判定为碎裂几何：{parts} 块、{nonman} 非流形边、"
+            f"最大洞跨度仅 {span*100:.2f}% 直径 → 建议体素重建")
+        return True
+    return False
+
+
+def _voxel_rebuild_auto(mesh: trimesh.Trimesh, opts: Dict,
+                        log: Callable[[str], None]) -> trimesh.Trimesh:
+    """自适应体素重建：按面数预算选分辨率，保证结果封闭。"""
+    diag = float(np.linalg.norm(mesh.extents)) or 1.0
+    budget = int(opts.get("voxel_max_faces") or 600_000)
+
+    # 分辨率从粗到细试；面数随 div² 增长，先估再验
+    for div in (120, 180, 240, 320, 420, 500):
+        pitch = diag / div
+        try:
+            vg = mesh.voxelized(pitch=pitch).fill()
+            out = vg.marching_cubes
+            if len(out.faces) == 0:
+                continue
+            out = out.copy()
+            out.apply_transform(vg.transform)
+
+            ok = False
+            try:
+                ok = bool(out.is_watertight) and bool(out.is_winding_consistent)
+            except Exception:
+                pass
+            if not ok:
+                continue
+
+            over = len(out.faces) > budget
+            log(f"体素重建 div={div}（pitch={pitch:.5f}）："
+                f"{len(out.faces):,} 面，封闭={ok}"
+                + ("，超出预算将采用上一档" if over else ""))
+            if not over:
+                return out
+            # 超预算就停在前一档（外层已保存）
+        except Exception as exc:
+            log(f"体素重建 div={div} 失败：{exc}")
+            continue
+    return mesh
+
+
 def _voxel_remesh(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> trimesh.Trimesh:
     diag = float(np.linalg.norm(mesh.extents)) or 1.0
     pitch = float(opts.get("voxel_pitch") or 0.0)
@@ -1090,6 +1214,7 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     m = _remove_small_bodies(m, opts, log)
     step(68, "清理封口产生的退化面")
     # 收尾：清退化面 → 若因此露出小缺口就再封口，最多 3 轮
+    closed_after_normals = False
     for _ in range(3):
         m = _strip_degenerate(m, log)
         if m.is_watertight or _count_edges(m)[0] == 0:
@@ -1098,14 +1223,57 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
             break
         try:
             m = _fan_fill_holes(m, max_edges=max(int(opts.get("max_hole_edges") or 10000), 100000), log=log)
+            closed_after_normals = True
         except Exception as exc:
             log(f"收尾补洞跳过：{exc}")
             break
     m = _strip_degenerate(m, log)
+
+    # 收尾补洞生成的新面绕序是随手定的，必须再修一次法向，
+    # 否则「法向一致」会在最后一步被破坏（实测 True → False）。
+    if closed_after_normals:
+        step(70, "复修法向")
+        m = _fix_normals(m, log)
+
+    # 碎裂几何诊断：只诊断、只提示，**不自动重建**。
+    #
+    # 体素重建（voxelize → fill → marching cubes）确实能把这个模型
+    # 变成封闭网格，但它会把曲面细节磨平成体素棱面 ——
+    # 对铭文、薄壁、锐边这类特征是不可逆的损失。
+    # 所以这一步只给出建议，是否重建由用户自己勾选决定。
+    voxel_advice: Dict[str, Any] = {}
+    if _count_edges(m)[0] and not opts.get("voxel_remesh"):
+        sev_after = _severity(m)
+        # 判定「碎裂」要用**修复前**的形态：
+        # 修复过程会顺手合并碎块、清非流形边（156 块 → 1 块、158 → 0），
+        # 用修复后的指标判定就永远不达标，建议永远不出现。
+        sev = _severity(mesh)
+        log(f"常规修复后仍不封闭：{sev_after['boundary']} 边界边、"
+            f"{sev_after['nonmanifold']} 非流形边、{sev_after['parts']} 块"
+            f"（原始 {sev['parts']} 块 / {sev['nonmanifold']} 非流形边）")
+
+        if _should_voxel_fallback(m, sev, log):
+            voxel_advice = {
+                "kind": "voxel_suggest",
+                "parts": sev["parts"],
+                "nonmanifold": sev["nonmanifold"],
+                "boundary": sev_after["boundary"],
+                "message": (
+                    f"该模型碎裂严重（原始 {sev['parts']} 个碎片、"
+                    f"{sev['nonmanifold']} 条非流形边），"
+                    f"补洞后仍残留 {sev_after['boundary']} 条边界边，"
+                    f"常规补洞无法封闭。"
+                    f"可勾选「体素重建」再修一次获得封闭网格 —— "
+                    f"注意它会磨平曲面细节（锐边、铭文、薄壁会变圆钝），"
+                    f"请在切片软件里确认后再决定。"
+                ),
+            }
+            log("已生成体素重建建议（未自动执行，需用户勾选）")
+
     if _count_edges(m)[0]:
         log(f"收尾后仍有 {_count_edges(m)[0]} 条边界边")
     if opts.get("voxel_remesh"):
-        step(70, "体素重建")
+        step(74, "体素重建")
         m = _voxel_remesh(m, opts, log)
     if opts.get("smooth_iters", 0):
         step(78, "平滑")
@@ -1140,12 +1308,167 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         "preview": preview,
         "fixed": bool(after.get("watertight") and not before.get("watertight")) or (
             before.get("boundary_edges", 0) > 0 and after.get("boundary_edges", 0) == 0),
+        # 修复建议（不自动执行）：目前只有「体素重建」一种
+        "advice": voxel_advice or None,
     }
 
 
 # --------------------------------------------------------------------------
 # 导出
 # --------------------------------------------------------------------------
+
+def apply_transform(mesh: trimesh.Trimesh, scale=(1.0, 1.0, 1.0),
+                    rotate_deg=(0.0, 0.0, 0.0),
+                    translate=(0.0, 0.0, 0.0),
+                    pivot: str = "center",
+                    target_size=None,
+                    drop_to_ground: bool = False) -> trimesh.Trimesh:
+    """按 XYZ 缩放 / 旋转 / 平移，返回新网格。
+
+    两种调用方式：
+
+    1) 传统方式（给倍率）
+       scale=(sx, sy, sz)  三轴缩放系数
+
+    2) 网页用的方式（给目标世界尺寸，推荐）
+       target_size=(tx, ty, tz)  目标「旋转后」的世界包围盒尺寸（mm）
+       这时 scale 被忽略，内部按下面的算法反解倍率：
+         a. 先只旋转，量出旋转后的世界包围盒 worldSize
+         b. 世界轴倍率 = target / worldSize
+         c. 轴置换回模型自身轴 → 应用到顶点
+       这样「输入 200 就是世界 X 跨度 200」，与前端预览完全一致。
+
+    参数
+    ----
+    pivot            : center / min / origin（缩放旋转的基准点）
+    target_size      : (tx,ty,tz) 目标世界尺寸；给了就忽略 scale
+    drop_to_ground   : 变换后把底面压到 z=0（Z 是高低方向）
+
+    顺序：先缩放 → 再旋转 → 最后平移。
+    """
+    m = mesh.copy()
+    verts = np.asarray(m.vertices, dtype=np.float64)
+    faces = np.asarray(m.faces, dtype=np.int64)
+
+    if pivot == "min":
+        base = verts.min(axis=0)
+    elif pivot == "origin":
+        base = np.zeros(3, dtype=np.float64)
+    else:
+        base = (verts.min(axis=0) + verts.max(axis=0)) / 2.0
+
+    rx, ry, rz = (np.deg2rad(float(a)) for a in rotate_deg)
+
+    def rot_matrix() -> np.ndarray:
+        """与 three.js Euler('XYZ') 一致的旋转矩阵。"""
+        cx, sx_ = np.cos(rx), np.sin(rx)
+        cy, sy_ = np.cos(ry), np.sin(ry)
+        cz, sz_ = np.cos(rz), np.sin(rz)
+
+        Rx = np.array([[1, 0, 0],
+                       [0, cx, -sx_],
+                       [0, sx_, cx]], dtype=np.float64)
+        Ry = np.array([[cy, 0, sy_],
+                       [0, 1, 0],
+                       [-sy_, 0, cy]], dtype=np.float64)
+        Rz = np.array([[cz, -sz_, 0],
+                       [sz_, cz, 0],
+                       [0, 0, 1]], dtype=np.float64)
+        return Rx @ Ry @ Rz
+
+    R = rot_matrix()
+
+    local = verts - base
+    shift = base + np.asarray([float(t) for t in translate], dtype=np.float64)
+
+    def bake(sc3: np.ndarray) -> np.ndarray:
+        """按给定自身轴倍率烘焙顶点（缩放→旋转→平移）。"""
+        return (local * sc3) @ R.T + shift
+
+    if target_size is not None:
+        target = np.asarray([max(float(v), 1e-6) for v in target_size],
+                            dtype=np.float64)
+
+        # 初值：按「旋转后世界包围盒」反解
+        rotated_only = local @ R.T
+        world_size = np.maximum(
+            rotated_only.max(axis=0) - rotated_only.min(axis=0), 1e-9)
+        world_ratio = target / world_size
+
+        world_of_self = []
+        for i in range(3):
+            col = np.abs(R[:, i])
+            world_of_self.append(int(np.argmax(col)))
+        self_of_world = [0, 0, 0]
+        for i in range(3):
+            self_of_world[world_of_self[i]] = i
+
+        sc = np.array([world_ratio[self_of_world[i]] for i in range(3)],
+                      dtype=np.float64)
+
+        # 迭代修正：非 90° 旋转时初值有偏差，用实测包围盒逐步逼近。
+        #
+        # 必须限幅，否则会发散：若某轴被压到接近 0，err = target/cur 会爆炸，
+        # 下一轮 cur 更小，正反馈直接把倍率推到天文数字
+        # （实测出现过导出 0 × 274841 × 274841）。
+        def _err_of(sc3):
+            b = bake(sc3)
+            cur = np.maximum(b.max(axis=0) - b.min(axis=0), 1e-9)
+            return np.abs(target / cur - 1.0).max()
+
+        is_odd_angle = np.any(
+            np.abs(np.mod(np.asarray(rotate_deg, dtype=np.float64), 90.0)) > 1e-6)
+        if is_odd_angle:
+            best_sc = sc.copy()
+            best_err = _err_of(sc)
+
+            for _ in range(25):
+                if best_err < 5e-3:
+                    break
+
+                b = bake(sc)
+                cur = np.maximum(b.max(axis=0) - b.min(axis=0), 1e-9)
+                err = target / cur
+
+                # 限幅放宽到 [0.5, 2]，收敛更稳（太窄会在目标附近来回跳）
+                err = np.clip(err, 0.5, 2.0)
+                cand = np.clip(sc * err, 1e-4, 1e4)
+
+                cand_err = _err_of(cand)
+                if cand_err < best_err - 1e-9:
+                    best_sc, best_err = cand.copy(), cand_err
+                    sc = cand
+                else:
+                    # 已经不改进：回退并用阻尼减半步长再试一次
+                    cand2 = np.clip(sc * (1.0 + (err - 1.0) * 0.3), 1e-4, 1e4)
+                    cand2_err = _err_of(cand2)
+                    if cand2_err < best_err - 1e-9:
+                        best_sc, best_err = cand2.copy(), cand2_err
+                        sc = cand2
+                    else:
+                        break
+
+            sc = best_sc
+    else:
+        sc = np.asarray([float(v) for v in scale], dtype=np.float64)
+
+    if np.any(sc <= 0):
+        raise RepairError("缩放系数必须大于 0")
+
+    v = bake(sc)
+
+    # 贴地
+    if drop_to_ground:
+        # Z 才是高低方向：把最低点压到 z = 0
+        v[:, 2] -= v[:, 2].min()
+
+    out = trimesh.Trimesh(vertices=v, faces=faces, process=False)
+    try:
+        out.fix_normals()
+    except Exception:
+        pass
+    return out
+
 
 def export_stl(mesh: trimesh.Trimesh) -> bytes:
     return trimesh.exchange.stl.export_stl(mesh)

@@ -103,11 +103,21 @@ def run_repair_task(job_id: str, path: str, filename: str,
     # 文件名必须和 app.py 的 GEO_CACHE_VERSION 一致，否则前端读不到、白等一次重算。
     # 不能 import app（会连带把 FastAPI 整个装起来）：
     # 版本号由 app.py 写进环境变量，spawn 出来的子进程能继承。
-    GEO_CACHE_VERSION = os.environ.get("STLREPAIR_CACHE_VERSION", "v2")
+    GEO_CACHE_VERSION = os.environ.get("STLREPAIR_CACHE_VERSION", "v3")
     try:
         mesh, _ = mr.load_mesh(result["stl"], "repaired.stl")
         blob = mr.geometry_binary(mesh)
-        with open(os.path.join(outdir, f"geometry_after_{GEO_CACHE_VERSION}.bin"), "wb") as f:
+        # 与 app.py 的缓存键规则保持一致：after 必须带算法版本与参数指纹，
+        # 否则改了算法/参数仍会读到旧缓存（用户反馈"修复后像是用了缓存"）。
+        import hashlib
+        import json as _json
+        _algo = os.environ.get("STLREPAIR_ALGO_VERSION", "r3")
+        try:
+            _raw = _json.dumps(options or {}, sort_keys=True, ensure_ascii=False)
+        except Exception:
+            _raw = str(sorted((options or {}).items()))
+        _opt = hashlib.sha1(_raw.encode("utf-8")).hexdigest()[:8]
+        with open(os.path.join(outdir, f"geometry_after_{_algo}_{_opt}_{GEO_CACHE_VERSION}.bin"), "wb") as f:
             f.write(blob)
         out["geometry_ready"] = True
     except Exception:
@@ -120,6 +130,8 @@ def run_repair_task(job_id: str, path: str, filename: str,
         "logs": result["logs"],
         "elapsed": result["elapsed"],
         "fixed": result["fixed"],
+        # 修复建议（如体素重建）：透传给前端显示，不自动执行
+        "advice": result.get("advice"),
     })
     write_progress(outdir, 100, "完成", t0)
     _write_json(os.path.join(outdir, "result.json"), out)

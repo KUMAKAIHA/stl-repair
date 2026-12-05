@@ -42,9 +42,15 @@ DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))
 # 这个号就必须加一，否则旧缓存会被一直复用 —— 用户看到的就是
 # 「改了参数还是老样子」。之前把预览上限从 80 万提到 200 万时漏了这一步，
 # 老虎躺这类老任务一直返回按 80 万面抽稀的旧缓存，看起来"雷霆大扇面"没消失。
-GEO_CACHE_VERSION = "v2"
+# 几何缓存版本：
+#   GEO_CACHE_VERSION   —— 打包格式版本（改 binary 布局时 +1）
+#   REPAIR_ALGO_VERSION —— 修复算法版本（改补洞/法向/清理逻辑时 +1）
+# 两者任一变，旧缓存自动作废。
+GEO_CACHE_VERSION = "v3"
+REPAIR_ALGO_VERSION = "r3"   # r3: 碎裂几何自动体素重建 + 收尾后复修法向
 # 子进程（spawn）需要同样的版本号来命名 geometry_after 缓存
 os.environ.setdefault("STLREPAIR_CACHE_VERSION", GEO_CACHE_VERSION)
+os.environ.setdefault("STLREPAIR_ALGO_VERSION", REPAIR_ALGO_VERSION)
 
 ALLOWED_EXT = {".stl", ".obj"}
 
@@ -315,14 +321,20 @@ async def upload(file: UploadFile = File(...)):
     if reused_id:
         try:
             meta = read_meta(reused_id)
-            touch_job(job_dir(reused_id))     # 续期
-            meta["reused"] = True
-            meta["reuse_count"] = int(meta.get("reuse_count") or 0) + 1
-            meta["last_reused_at"] = time.time()
-            write_meta(reused_id, meta)
-            print(f"[dedup] 复用任务 {reused_id}（第 {meta['reuse_count']} 次），"
-                  f"内容 {digest}", flush=True)
-            return meta
+            # 复用前必须校验算法版本：旧 job 是老算法算出来的，
+            # 复用它等于让用户看到过期结果（表现为"改了修复逻辑毫无变化"）。
+            if meta.get("algo_version") == REPAIR_ALGO_VERSION:
+                touch_job(job_dir(reused_id))     # 续期
+                meta["reused"] = True
+                meta["reuse_count"] = int(meta.get("reuse_count") or 0) + 1
+                meta["last_reused_at"] = time.time()
+                write_meta(reused_id, meta)
+                print(f"[dedup] 复用任务 {reused_id}（第 {meta['reuse_count']} 次），"
+                      f"内容 {digest}", flush=True)
+                return meta
+            print(f"[dedup] 任务 {reused_id} 算法版本 "
+                  f"{meta.get('algo_version')!r} != {REPAIR_ALGO_VERSION!r}，不复用",
+                  flush=True)
         except Exception:
             pass   # 复用失败就走正常新建
 
@@ -455,6 +467,8 @@ def repair(job_id: str, options: str = Form("{}")):
     except RuntimeError as exc:
         raise HTTPException(429, str(exc))
 
+    # 记录算法版本：复用时据此判断旧结果是否还能用
+    meta["algo_version"] = REPAIR_ALGO_VERSION
     meta.update({"status": "queued", "options": opts, "queued_at": time.time(),
                  "mem_estimate_gb": mem_gb})
     write_meta(job_id, meta)
@@ -503,6 +517,7 @@ def repair_status(job_id: str):
                     "logs": res.get("logs", []),
                     "repair_seconds": res.get("elapsed"),
                     "fixed": res.get("fixed"),
+                    "advice": res.get("advice"),
                     "repaired_at": time.time(),
                     "geometry_ready": res.get("geometry_ready", False),
                 })
@@ -532,6 +547,8 @@ def repair_status(job_id: str):
             "before": meta.get("before"),
             "defects_before": meta.get("defects_before"),
             "repair_seconds": meta.get("repair_seconds"),
+            # 修复建议（如体素重建）：只提示，不自动执行
+            "advice": meta.get("advice"),
         })
     elif st == "error":
         out["error"] = meta.get("error") or "修复失败"
@@ -574,31 +591,144 @@ def get_logs(job_id: str):
     return {"logs": read_meta(job_id).get("logs", [])}
 
 
+def _content_disposition(filename: str) -> str:
+    """构造 Content-Disposition 头，正确处理中文文件名。
+
+    HTTP 头必须是 latin-1，直接用中文会抛
+    UnicodeEncodeError: 'latin-1' codec can't encode characters。
+    标准做法（RFC 5987）：ASCII 兜底放 filename，UTF-8 放 filename*。
+    """
+    from urllib.parse import quote
+    ascii_fallback = filename.encode("ascii", "ignore").decode("ascii") or "download"
+    # 去掉可能的引号，避免破坏语法
+    ascii_fallback = ascii_fallback.replace('"', "")
+    if ascii_fallback.strip("._-") == "":
+        ascii_fallback = "download"
+    quoted = quote(filename, safe="")
+    return (f"attachment; filename=\"{ascii_fallback}\"; "
+            f"filename*=UTF-8''{quoted}")
+
+
 @app.get("/api/download/{job_id}")
-def download(job_id: str, fmt: str = "stl"):
+def download(job_id: str, fmt: str = "stl",
+             scale: str = "", rotate: str = "", translate: str = "",
+             pivot: str = "center", which: str = "after",
+             target_size: str = "", drop: int = 0):
+    """下载修复结果；可选按 XYZ 三向缩放 / 旋转 / 平移后再导出。
+
+    scale / rotate / translate 都是 "x,y,z" 形式的字符串，不传表示不变换。
+    带变换时不会复用缓存文件（每次按参数实时生成），
+    不带变换时仍走原来的磁盘文件 / 按需转 OBJ 路径。
+    """
     meta = read_meta(job_id)
     if meta.get("status") != "repaired":
         raise HTTPException(409, "尚未完成修复")
     fmt = fmt.lower()
     if fmt not in ("stl", "obj"):
         raise HTTPException(400, "fmt 只能是 stl 或 obj")
-    path = job_dir(job_id) / f"repaired.{fmt}"
-    if not path.exists():
-        # 大模型未预生成 OBJ：此时按需转换
-        stl_path = job_dir(job_id) / "repaired.stl"
-        if fmt != "obj" or not stl_path.exists():
-            raise HTTPException(404, "文件不存在")
+    which = "before" if which == "before" else "after"
+
+    def parse_triple(text: str, name: str, default: float):
+        if not text:
+            return (default, default, default)
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) != 3:
+            raise HTTPException(400, f"{name} 需要三个逗号分隔的数值，例如 1,1,1")
         try:
-            mesh, _ = mr.load_mesh(stl_path.read_bytes(), "repaired.stl")
-            path.write_bytes(mr.export_obj(mesh))
-        except Exception as exc:
-            raise HTTPException(500, f"OBJ 转换失败：{exc}")
+            return tuple(float(p) for p in parts)
+        except ValueError:
+            raise HTTPException(400, f"{name} 含非数字内容")
+
+    sc = parse_triple(scale, "scale", 1.0)
+    ro = parse_triple(rotate, "rotate", 0.0)
+    tr = parse_triple(translate, "translate", 0.0)
+
+    tsize = None
+    if target_size:
+        parts = [p.strip() for p in target_size.split(",")]
+        if len(parts) != 3:
+            raise HTTPException(400, "target_size 需要三个逗号分隔的数值")
+        try:
+            tsize = tuple(float(p) for p in parts)
+        except ValueError:
+            raise HTTPException(400, "target_size 含非数字内容")
+        if any(v <= 0 for v in tsize):
+            raise HTTPException(400, "target_size 必须全为正数")
+
+    drop_to_ground = bool(int(drop or 0))
+
+    has_transform = (tsize is not None or drop_to_ground
+                     or sc != (1.0, 1.0, 1.0) or ro != (0.0, 0.0, 0.0)
+                     or tr != (0.0, 0.0, 0.0))
+
     stem = Path(meta["filename"]).stem or "model"
-    return FileResponse(path, media_type="application/octet-stream",
-                        filename=f"{stem}_repaired.{fmt}")
+
+    if not has_transform:
+        path = job_dir(job_id) / (f"repaired.{fmt}" if which == "after"
+                                  else f"original{meta['ext']}")
+        if not path.exists() and fmt == "obj" and which == "after":
+            stl_path = job_dir(job_id) / "repaired.stl"
+            if not stl_path.exists():
+                raise HTTPException(404, "文件不存在")
+            try:
+                mesh, _ = mr.load_mesh(stl_path.read_bytes(), "repaired.stl")
+                path.write_bytes(mr.export_obj(mesh))
+            except Exception as exc:
+                raise HTTPException(500, f"OBJ 转换失败：{exc}")
+        if not path.exists():
+            raise HTTPException(404, "文件不存在")
+        suffix = "" if which == "after" else "_original"
+        return FileResponse(path, media_type="application/octet-stream",
+                            headers={
+                                "Content-Disposition":
+                                    _content_disposition(f"{stem}{suffix}.{fmt}"),
+                            })
+
+    # 带变换：现读现算，不落盘（避免参数组合无限膨胀占满磁盘）
+    src = job_dir(job_id) / (f"repaired.stl" if which == "after"
+                             else f"original{meta['ext']}")
+    if not src.exists():
+        raise HTTPException(404, "源文件不存在")
+    try:
+        mesh, _ = mr.load_mesh(src.read_bytes(), src.name, enforce_limit=False)
+        mesh = mr.apply_transform(mesh, scale=sc, rotate_deg=ro,
+                                  translate=tr, pivot=pivot,
+                                  target_size=tsize,
+                                  drop_to_ground=drop_to_ground)
+        data = mr.export_obj(mesh) if fmt == "obj" else mr.export_stl(mesh)
+    except mr.RepairError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"导出失败：{exc}")
+
+    tag = f"_s{sc[0]:g}-{sc[1]:g}-{sc[2]:g}_r{ro[0]:g}-{ro[1]:g}-{ro[2]:g}"
+    fname = f"{stem}{tag}.{fmt}"
+    return Response(data, media_type="application/octet-stream",
+                    headers={
+                        "Content-Disposition": _content_disposition(fname),
+                        "Cache-Control": "no-store",
+                    })
 
 
-def _cached_geometry(job_id: str, which: str, path: Path) -> bytes:
+def _options_key(options: dict | None) -> str:
+    """把修复参数压成稳定的短串，用于缓存键。
+
+    参数一变，after 缓存就必须重建 —— 否则用户改了「去重/补洞/体素重建」
+    等选项，看到的还是上一次的结果。
+    """
+    import hashlib
+    import json as _json
+    if not options:
+        return "def"
+    try:
+        raw = _json.dumps(options, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        raw = str(sorted(options.items()))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def _cached_geometry(job_id: str, which: str, path: Path,
+                     options: dict | None = None) -> bytes:
     """几何数据缓存到磁盘，之后直接秒回。
 
     大模型首次约 50-100 秒（解析 + 减面）；解析结果另存 npz，
@@ -606,9 +736,16 @@ def _cached_geometry(job_id: str, which: str, path: Path) -> bytes:
 
     缓存文件名带 GEO_CACHE_VERSION，预览参数一变旧缓存自动作废。
     """
-    cache = job_dir(job_id) / f"geometry_{which}_{GEO_CACHE_VERSION}.bin"
-    if cache.exists() and cache.stat().st_mtime >= path.stat().st_mtime:
-        return cache.read_bytes()
+    # 键包含：打包版本 + 算法版本 + 参数指纹
+    # after 的结果取决于修复算法与参数，before 与它们无关（用 def 固定）
+    tag = (which if which == "before"
+           else f"{which}_{REPAIR_ALGO_VERSION}_{_options_key(options)}")
+    cache = job_dir(job_id) / f"geometry_{tag}_{GEO_CACHE_VERSION}.bin"
+    if cache.exists():
+        cs, ps = cache.stat(), path.stat()
+        # mtime 精度可能只有秒级，同一秒内重写会误判 → 用 >= 且要求缓存非空
+        if cs.st_mtime >= ps.st_mtime and cs.st_size > 0:
+            return cache.read_bytes()
     mesh = _cached_mesh(job_id, which, path)
     blob = mr.geometry_binary(mesh)
     try:
@@ -657,7 +794,7 @@ def geometry(job_id: str, which: str = "before", fmt: str = "bin"):
         data["defects"] = mr.defects(mr.stats(mesh, deep=False))
         return JSONResponse(data)
     try:
-        blob = _cached_geometry(job_id, which, path)
+        blob = _cached_geometry(job_id, which, path, meta.get("options"))
     except mr.RepairError as exc:
         raise HTTPException(400, str(exc))
     return Response(blob, media_type="application/octet-stream",
@@ -678,7 +815,30 @@ def preview(job_id: str, which: str = "after"):
 @app.get("/", response_class=HTMLResponse)
 def index():
     p = STATIC / "index.html"
-    return HTMLResponse(p.read_text(encoding="utf-8"))
+    return HTMLResponse(p.read_text(encoding="utf-8"),
+                        headers={"Cache-Control": "no-cache, must-revalidate"})
 
 
-app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
+class CachedStatic(StaticFiles):
+    """带显式缓存策略的静态文件服务。
+
+    见文件头部注释：无 Cache-Control 时浏览器的启发式缓存会在
+    服务器更新后仍显示旧页面，调试时非常容易误判成"服务坏了"。
+    """
+
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        try:
+            full = STATIC / path
+            size = full.stat().st_size if full.exists() else 0
+        except Exception:
+            size = 0
+        # 第三方库（体积大、几乎不变）长缓存；自己的代码每次校验
+        if path.startswith("vendor/") and size > 50000:
+            resp.headers["Cache-Control"] = "public, max-age=604800"
+        else:
+            resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return resp
+
+
+app.mount("/static", CachedStatic(directory=str(STATIC)), name="static")

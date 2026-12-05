@@ -12,7 +12,10 @@
 import * as core from './meshcore.js';
 import { parseMeshFile } from './meshparse.js';
 
-let current = null;   // { verts, faces }
+let current = null;
+// 变换预览烘焙结果缓存：{ mesh, transform }
+// 导出直接复用，保证预览与导出逐位一致
+let xformCache = null;   // { verts, faces }
 
 const post = (msg) => self.postMessage(msg);
 const progress = (stage, pct, detail) => post({ type: 'progress', stage, pct, detail });
@@ -130,12 +133,33 @@ self.onmessage = async (e) => {
       const diag = core.diagnose(mesh);
       current = mesh;
 
+      /*
+       * 碎裂几何诊断：本地模式没有体素重建能力，只给出建议让用户
+       * 切到服务器模式处理（体素重建会磨平细节，不该自动做）。
+       */
+      let advice = null;
+      // diagnose() 返回的字段是下划线命名
+      const bnd = diag.boundary_edges || 0;
+      const nm = diag.nonmanifold_edges || 0;
+      const parts = diag.bodies || 1;
+      if ((bnd > 0 || nm > 0) && (parts > 8 || nm > Math.max(200, diag.faces / 2000))) {
+        advice = {
+          kind: 'voxel_suggest',
+          parts, nonmanifold: nm, boundary: bnd,
+          message:
+            `该模型碎裂严重（${parts} 个碎片、${nm} 条非流形边），` +
+            `浏览器端补洞无法封闭。可切到「服务器模式」并勾选「体素重建」再修一次` +
+            ` —— 注意它会磨平曲面细节（锐边、铭文、薄壁会变圆钝）。`,
+        };
+        logs.push('已生成体素重建建议（本地模式不支持，需切换到服务器模式）');
+      }
+
       const prev = buildPreview(mesh);
       const stl = exportSTLBytes(mesh);
       logs.push(`完成，用时 ${((performance.now() - t0) / 1000).toFixed(1)}s`);
 
       post({
-        type: 'repaired', diag, logs,
+        type: 'repaired', diag, logs, advice,
         nFaces: mesh.faces.length / 3,
         preview: prev,
         stlBytes: stl.byteLength,
@@ -144,8 +168,38 @@ self.onmessage = async (e) => {
 
     } else if (msg.type === 'exportObj') {
       if (!current) throw new Error('没有网格');
-      const blob = core.exportOBJ(current);
-      post({ type: 'objBlob', blob });
+      const mesh = xformCache?.mesh
+        ? xformCache.mesh
+        : (msg.transform ? core.transformMesh(current, msg.transform) : current);
+      const blob = core.exportOBJ(mesh);
+      post({ type: 'objBlob', blob, transformed: !!msg.transform });
+
+    } else if (msg.type === 'transformPreview') {
+      /*
+       * 预览用 transformMesh 烘焙，并把结果缓存到 xformCache。
+       *
+       * 关键：导出（exportStl/exportObj）优先复用这份缓存，
+       * 保证「看到的」与「导出的」是**同一份顶点数据**，
+       * 不会因为两次独立计算（迭代有多解）而产生差异。
+       */
+      if (!current) throw new Error('没有网格');
+      const mesh = msg.transform
+        ? core.transformMesh(current, msg.transform)
+        : current;
+      xformCache = { mesh, transform: msg.transform || null };
+      const prev = buildPreview(mesh);
+      post({ type: 'transformPreview', ...prev }, [prev.pos.buffer]);
+
+    } else if (msg.type === 'exportStl') {
+      // 按当前 XYZ 变换导出 STL（本地模式不下发几何，全部在 Worker 里算）
+      if (!current) throw new Error('没有网格');
+      // 优先复用预览烘焙结果（同一份顶点 → 预览与导出必然一致）
+      const mesh = xformCache?.mesh
+        ? xformCache.mesh
+        : (msg.transform ? core.transformMesh(current, msg.transform) : current);
+      const bytes = exportSTLBytes(mesh);
+      post({ type: 'stlBlob', bytes, transformed: !!msg.transform }, [bytes.buffer]);
+
 
     } else if (msg.type === 'preview') {
       // 生成预览用几何（顶点坐标 float32 交错数组）

@@ -1017,6 +1017,143 @@ export function clusterDecimate(mesh, targetFaces) {
 /* 导出                                                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 按 XYZ 三向缩放 / 旋转 / 平移，返回新网格。
+ * 顺序：缩放 → 旋转(X→Y→Z) → 平移，与 Python 版一致。
+ *
+ * @param {object} mesh
+ * @param {{scale?:number[], rotate?:number[], translate?:number[], pivot?:string}} t
+ *    scale      三轴缩放系数，默认 1
+ *    rotate     绕 X/Y/Z 轴的角度（度），默认 0
+ *    translate  平移量，默认 0
+ *    pivot      'center'（默认）| 'origin' | 'min'
+ */
+export function transformMesh(mesh, t = {}) {
+  const { verts, faces } = mesh;
+  const nv = verts.length / 3 | 0;
+  if (!nv) return { verts: new Float32Array(0), faces: faces || null };
+
+  const ro = t.rotate || [0, 0, 0];
+  const tr = t.translate || [0, 0, 0];
+  const pivot = t.pivot || 'center';
+
+  const rx = ro[0] * Math.PI / 180;
+  const ry = ro[1] * Math.PI / 180;
+  const rz = ro[2] * Math.PI / 180;
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+
+  /* ---- 1) 一次遍历：原始包围盒 ---- */
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity;
+  let x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let i = 0; i < nv; i++) {
+    const x = verts[i * 3], y = verts[i * 3 + 1], z = verts[i * 3 + 2];
+    if (x < x0) x0 = x; if (x > x1) x1 = x;
+    if (y < y0) y0 = y; if (y > y1) y1 = y;
+    if (z < z0) z0 = z; if (z > z1) z1 = z;
+  }
+
+  let bx = 0, by = 0, bz = 0;
+  if (pivot === 'min') { bx = x0; by = y0; bz = z0; }
+  else if (pivot !== 'origin') {
+    bx = (x0 + x1) / 2; by = (y0 + y1) / 2; bz = (z0 + z1) / 2;
+  }
+
+  /* ---- 2) 决定自身轴倍率（O(1)，不遍历顶点） ---- */
+  let useScale;
+  if (t.targetMm && t.targetMm.length === 3) {
+    /*
+     * 目标世界尺寸 → 自身轴倍率。
+     *
+     * 对 90° 倍数的旋转，世界轴与自身轴只差一个置换，用旋转矩阵
+     * 每列的最大分量判断即可，完全精确。
+     * 非 90° 时用同一公式得到的仍是同一个近似 —— 关键好处是
+     * 「预览」和「导出」调的是这个函数，结果必然一致。
+     */
+    const R = [
+      [cy * cz, -cy * sz, sy],
+      [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy],
+      [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy],
+    ];
+    const worldOfSelf = [0, 1, 2].map((i) => {
+      const col = [Math.abs(R[0][i]), Math.abs(R[1][i]), Math.abs(R[2][i])];
+      return col.indexOf(Math.max(...col));
+    });
+    const selfOfWorld = [0, 0, 0];
+    for (let i = 0; i < 3; i++) selfOfWorld[worldOfSelf[i]] = i;
+
+    // 旋转后的世界包围盒（用原始尺寸按置换重排即可，无需遍历）
+    const baseExt = [x1 - x0, y1 - y0, z1 - z0];
+    const worldExt = [0, 1, 2].map((wi) => Math.max(baseExt[selfOfWorld[wi]], 1e-9));
+
+    const target = t.targetMm.map((v) => Math.max(Number(v) || 1, 1e-6));
+    const worldRatio = [0, 1, 2].map((i) => target[i] / worldExt[i]);
+
+    useScale = [0, 1, 2].map((si) => {
+      const v = worldRatio[selfOfWorld[si]];
+      return Number.isFinite(v) && v > 0 ? Math.min(1e4, Math.max(1e-4, v)) : 1;
+    });
+  } else {
+    useScale = (t.scale || [1, 1, 1]).map((v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 1;
+    });
+  }
+
+  /* ---- 3) 一次遍历烘焙 ---- */
+  const out = new Float32Array(nv * 3);
+  for (let i = 0; i < nv; i++) {
+    let x = (verts[i * 3] - bx) * useScale[0];
+    let y = (verts[i * 3 + 1] - by) * useScale[1];
+    let z = (verts[i * 3 + 2] - bz) * useScale[2];
+
+    /*
+     * 旋转顺序必须与 three.js 的 Euler('XYZ') 完全一致。
+     *
+     * three.js 的 'XYZ' 表示 R = Rx · Ry · Rz（先作用 Rz），
+     * 即对列向量 v：先被 Rz 转，再 Ry，再 Rx。
+     * 早先按 Z→Y→X 依次调用是对的，但要注意内层符号。
+     *
+     * 这里用与 three.js Matrix4.makeRotationFromEuler 等价的公式，
+     * 逐分量展开，避免顺序歧义：
+     */
+    {
+      const x0v = x, y0v = y, z0v = z;
+      // R = Rx(x) · Ry(y) · Rz(z)
+      // 第一列旋 Ry·Rz，第二列，第三列
+      // 直接展开 3x3：
+      const m00 = cy * cz;
+      const m01 = -cy * sz;
+      const m02 = sy;
+      const m10 = cx * sz + sx * sy * cz;
+      const m11 = cx * cz - sx * sy * sz;
+      const m12 = -sx * cy;
+      const m20 = sx * sz - cx * sy * cz;
+      const m21 = sx * cz + cx * sy * sz;
+      const m22 = cx * cy;
+
+      x = m00 * x0v + m01 * y0v + m02 * z0v;
+      y = m10 * x0v + m11 * y0v + m12 * z0v;
+      z = m20 * x0v + m21 * y0v + m22 * z0v;
+    }
+
+    out[i * 3] = x + bx + tr[0];
+    out[i * 3 + 1] = y + by + tr[1];
+    out[i * 3 + 2] = z + bz + tr[2];
+  }
+
+  /* ---- 4) 贴地（Z 是高低方向） ---- */
+  if (t.drop) {
+    let minZ = Infinity;
+    for (let i = 2; i < out.length; i += 3) if (out[i] < minZ) minZ = out[i];
+    if (Number.isFinite(minZ) && Math.abs(minZ) > 1e-9) {
+      for (let i = 2; i < out.length; i += 3) out[i] -= minZ;
+    }
+  }
+
+  return { verts: out, faces: faces ? faces.slice() : null };
+}
 export function exportSTL(mesh) {
   const nf = mesh.faces.length / 3 | 0;
   const buf = new ArrayBuffer(84 + nf * 50);
