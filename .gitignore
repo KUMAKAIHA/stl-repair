@@ -26,6 +26,7 @@ data/
 
 # 凭据与本地配置：绝不入库
 secrets/
+credentials/
 *.pem
 *.key
 id_rsa*
