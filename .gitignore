@@ -25,18 +25,15 @@ Thumbs.db
 data/
 
 # 凭据与本地配置：绝不入库
-secrets/
-credentials/
+.secrets/
 *.pem
 *.key
 id_rsa*
 .env
 .env.*
-# 个人部署脚本（含内网地址/用户名）
-tools/deploy208_xform.py
-# 本地隐私扫描工具
-tools/privacy_scan.py
-# 本地验证脚本（含真实模型路径）
-tools/verify_user.cjs
-# 本地验证脚本
+
+# 本地运维脚本（含内网地址/密钥路径，不入库）
+tools/upload_src.py
+tools/push_github.py
 tools/check_final.cjs
+tools/verify_user.cjs

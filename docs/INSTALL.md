@@ -172,12 +172,8 @@ docker build --build-arg PIP_INDEX=https://pypi.org/simple/ -t stl-repair:local 
 
 ## 四、本地模式单独使用（不需要服务器）
 
-如果只想在单机上用**纯浏览器计算**（不起服务器），直接打开页面、
-在右上角切换到「本地模式」即可 —— 模型不会上传，
-计算全部在浏览器内完成。
-
-本地模式不需要独立安装包：服务端页面本身就包含两套引擎，
-切换即可。
+如果只想在单机上用**纯浏览器计算**（不起服务器），见 [`local/README.md`](../local/README.md)，
+或直接用打包好的 `stlrepair-local.zip`：解压后双击 `启动.bat`。
 
 ---
 

@@ -3,7 +3,7 @@
 对标 [Formware Online STL Repair](https://www.formware.co/onlinestlrepair) 的自托管替代品，
 额外支持 **OBJ**（Formware 只收 STL）。
 
-- Docker Hub：**`kumakaiha/stl-repair:latest`**（当前 1.2.0）
+- Docker Hub：**`kumakaiha/stl-repair:latest`**（当前 1.3.0）
 - 部署方式：见 [`docs/INSTALL.md`](docs/INSTALL.md)（Docker 或 systemd，主机名/端口自行配置）
 
 **一个页面，两种模式：**
@@ -42,7 +42,7 @@ bash install-service.sh
 
 ### 纯浏览器（不需要服务器）
 
-直接打开 `http://<服务器>:8095/`，在页面右上角切换到「本地模式」即可在浏览器内计算。
+解压 `stlrepair-local.zip`，双击 `启动.bat`。见 [local/README.md](local/README.md)。
 
 ---
 
@@ -53,7 +53,7 @@ bash install-service.sh
 | 补洞 | 扇形封口 + 分叉顶点拆分 | MeshLab close_holes → trimesh → **MeshFix 兜底** |
 | 法向 | BFS 一致化 + 按壳体翻正 | MeshLab 一致化 + 按壳体翻正 |
 | 非流形边 | 拆分分叉顶点 | MeshLab 清理 |
-| 体素重建 | ❌ | ✅ |
+| 体素重建 | ❌ | ✅（会磨平细节，需手动勾选） |
 | 减面 | 聚类 | MeshLab quadric / clustering |
 | 平滑 | ❌ | ✅ 拉普拉斯平滑 |
 | 极端破碎网格 | 只能部分修复 | ✅ MeshFix 重建，能完全水密 |
@@ -87,6 +87,9 @@ bash install-service.sh
 | 3D 预览（孔洞红线高亮、修复前后对比） | ✅ three.js，全本地无 CDN |
 | 体素重建 / 减面 / 平滑（服务器模式） | ✅ |
 | **XYZ 三向缩放 / 旋转 / 平移 + 变换后导出** | ✅ 预览实时生效，导出按当前变换 |
+| **Z-up 坐标系** | ✅ Z 轴朝上，底面在 XY 平面，符合切片软件惯例 |
+| **自动贴地** | ✅ 任何变换后底面压到 z=0 |
+| **碎裂模型诊断** | ✅ 识别碎块/非流形，建议是否用体素重建（不自动执行） |
 | REST API | ✅ 见下 |
 | 自动清理 | ✅ TTL + 数量 + 容量 + 磁盘余量四重 |
 | 并行修复 | ✅ 3 路进程池 + 内存预算 |
@@ -382,6 +385,7 @@ stl-repair/
 │       ├── meshparse.js       本地模式：OBJ/STL 解析
 │       ├── repair-worker.js   本地模式：Web Worker
 │       └── vendor/            three.js（无 CDN）
+├── local/                     纯浏览器版（不含服务器代码，可独立分发）
 ├── docs/
 │   ├── INSTALL.md             安装手册
 │   ├── CONFIGURATION.md       环境变量参考
