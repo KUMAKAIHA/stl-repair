@@ -47,7 +47,7 @@ DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))
 #   REPAIR_ALGO_VERSION —— 修复算法版本（改补洞/法向/清理逻辑时 +1）
 # 两者任一变，旧缓存自动作废。
 GEO_CACHE_VERSION = "v4"   # v4: 预览面数 200万→32万，旧缓存作废
-REPAIR_ALGO_VERSION = "r3"   # r3: 碎裂几何自动体素重建 + 收尾后复修法向
+REPAIR_ALGO_VERSION = "r4"   # r4: 减面改为用户优先 + 向量化法向/焊接，旧结果全部作废
 # 子进程（spawn）需要同样的版本号来命名 geometry_after 缓存
 os.environ.setdefault("STLREPAIR_CACHE_VERSION", GEO_CACHE_VERSION)
 os.environ.setdefault("STLREPAIR_ALGO_VERSION", REPAIR_ALGO_VERSION)
@@ -465,11 +465,15 @@ def repair(job_id: str, options: str = Form("{}")):
         _new_opts = {}
 
     if meta.get("status") == "repaired":
-        if _opts_key(meta.get("options") or {}) == _opts_key(_new_opts):
+        # 除了 options，还要比对算法版本：算法变了旧结果就不再可信。
+        # （此前只比 options，导致升级算法后仍返回旧版本的坏结果）
+        same_opts = _opts_key(meta.get("options") or {}) == _opts_key(_new_opts)
+        same_algo = (meta.get("algo_version") or "") == REPAIR_ALGO_VERSION
+        if same_opts and same_algo:
             resp = dict(meta)
             resp.pop("logs", None)
             return resp
-        # 参数变了：作废旧结果，继续往下重新修复
+        # 参数或算法变了：作废旧结果，继续往下重新修复
         meta["status"] = "uploaded"
         meta.pop("repaired_at", None)
         meta.pop("after", None)
@@ -505,6 +509,22 @@ def repair(job_id: str, options: str = Form("{}")):
 
     # 记录算法版本：复用时据此判断旧结果是否还能用
     meta["algo_version"] = REPAIR_ALGO_VERSION
+    # 关键：清掉上一次的产物与耗时。
+    #
+    # 之前只改 status，repair_seconds / after 还是上一次的，
+    # 前端轮询时会把「旧结果 + 旧耗时」当成这次已完成，
+    # 表现为「改了参数没反应」「结果错位一步」。
+    for _k in ("repair_seconds", "after", "defects_after", "fixed",
+               "logs", "advice", "repaired_at"):
+        meta.pop(_k, None)
+    # result.json 也要删：status 接口会优先读它，
+    # 不删的话新任务一开始就会看到上一次的结果。
+    try:
+        _rj = job_dir(job_id) / "result.json"
+        if _rj.exists():
+            _rj.unlink()
+    except Exception:
+        pass
     meta.update({"status": "queued", "options": opts, "queued_at": time.time(),
                  "mem_estimate_gb": mem_gb})
     write_meta(job_id, meta)

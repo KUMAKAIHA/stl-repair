@@ -3,7 +3,7 @@
 对标 [Formware Online STL Repair](https://www.formware.co/onlinestlrepair) 的自托管替代品，
 额外支持 **OBJ**（Formware 只收 STL）。
 
-- Docker Hub：**`kumakaiha/stl-repair:latest`**（当前 1.5.0）
+- Docker Hub：**`kumakaiha/stl-repair:latest`**（当前 1.5.1）
 - 部署方式：见 [`docs/INSTALL.md`](docs/INSTALL.md)（Docker 或 systemd，主机名/端口自行配置）
 
 **一个页面，两种模式：**

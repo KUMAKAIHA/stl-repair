@@ -110,7 +110,7 @@ def run_repair_task(job_id: str, path: str, filename: str,
     # 文件名必须和 app.py 的 GEO_CACHE_VERSION 一致，否则前端读不到、白等一次重算。
     # 不能 import app（会连带把 FastAPI 整个装起来）：
     # 版本号由 app.py 写进环境变量，spawn 出来的子进程能继承。
-    GEO_CACHE_VERSION = os.environ.get("STLREPAIR_CACHE_VERSION", "v3")
+    GEO_CACHE_VERSION = os.environ.get("STLREPAIR_CACHE_VERSION", "v4")
     try:
         mesh, _ = mr.load_mesh(result["stl"], "repaired.stl")
         blob = mr.geometry_binary(mesh)

@@ -883,12 +883,14 @@ async function runServerRepair() {
 
     state.afterDiag = final.after;
     renderResult(final.after, final.logs || [], final.advice);
-    // 修复结果已就绪：立即恢复按钮，别让用户对着"完成"干等预览。
-    // 大模型（190 万面）预览要 20+ 秒，之前按钮一直 disabled、文案还是"完成"，
-    // 看起来像卡死。
-    state.busy = false;
-    btn.disabled = false;
-    btn.textContent = '开始修复';
+    /*
+     * 注意：这里不要提前把 busy 置回 false。
+     *
+     * 之前在这一步就恢复按钮，导致「预览还在生成」时按钮已可点击 ——
+     * 用户连点会向后端重复提交修复任务（同一 job 排队多次）。
+     * 按钮恢复统一放到整个流程结束（含预览）之后，见下方 finally。
+     */
+    btn.textContent = '完成';
     setProgress(94, '修复完成 · 正在生成预览（大模型需 20 秒左右）…');
 
     const res2 = await fetch(`/api/geometry/${state.jobId}?which=after`);
