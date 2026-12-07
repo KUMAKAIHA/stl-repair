@@ -1874,7 +1874,21 @@ def _cluster_decimate_meshlab(m: trimesh.Trimesh, max_faces: int) -> trimesh.Tri
 # 但实测在 6GB 上限下跑到 68% 就 OOM；
 # 而减面到 60 万面（573K）能完整跑完（186 秒）。
 # 真实开销主要来自非流形边的邻接表，拓扑越烂系数越高。
-MEM_GB_PER_FACE = 8.0e-6
+# 内存系数（GB / 面），实测标定。
+#
+# 方法：独立进程跑完整 repair()，读 ru_maxrss 峰值。
+#   300,960 面 → 1.85 GB
+#   515,074 面 → 2.03 GB
+#   815,910 面 → 3.02 GB
+#   1,181,413 面 → 约 4.2 GB
+#
+# 拟合得 ≈ 3.5e-6 GB/面。
+#
+# 历史教训：早先因 268 万面 OOM 就把系数从 2.2e-6 一路调到 8e-6，
+# 结果 6GB 预算只能处理 72.7 万面 —— 过度保守，
+# 用户填 90 万面也会被判超限强行减面。
+# 3.5e-6 是在向量化优化（_weld/BFS 法向）之后重新测的，与当前代码匹配。
+MEM_GB_PER_FACE = 3.5e-6
 
 
 def faces_for_memory_budget(budget_gb: float) -> int:
@@ -1903,7 +1917,9 @@ def auto_decimate_to_budget(mesh: trimesh.Trimesh, budget_gb: float,
         return mesh
 
     # 估算当前峰值，给用户看清楚为什么减
-    cur_gb = 0.18 + nf * 2.2e-6
+    # 注意：这里必须用同一个 MEM_GB_PER_FACE，否则日志数字和判定依据会打架
+    # （曾出现「估算 2.1GB」却「判定超过 5.2GB 上限」的矛盾日志）
+    cur_gb = 0.18 + nf * MEM_GB_PER_FACE
     log(f"内存预算 {budget_gb:.1f}GB，本模型 {nf:,} 面估算需 {cur_gb:.1f}GB，"
         f"超出可处理上限 {safe_faces:,} 面 → 自动减面")
 

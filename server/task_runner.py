@@ -35,28 +35,28 @@ MEM_HARD_CAP_GB = float(os.environ.get("STLREPAIR_MEM_HARD_CAP_GB", "13"))
 def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
     """估算单次修复的内存峰值（GB）。
 
-    实测标定（VmHWM，独立进程）：
-      392 万面 / 662MB OBJ（带 vt/vn） → 8.83 GB
-      192 万面 / 92MB STL             → 4.05 GB  (≈2.11 GB/百万面)
-      131 万面 / 63MB STL             → 约 2.8 GB
-      5 千面                          → 0.16 GB
+    实测标定（ru_maxrss，独立进程，2026-12 向量化优化后重测）：
+        300,960 面 → 1.85 GB
+        515,074 面 → 2.03 GB
+        815,910 面 → 3.02 GB
+       1,181,413 面 → 约 4.2 GB
+    拟合 ≈ 3.5e-6 GB/面。
 
     优先用面数（OBJ 的文件体积和面数关系与 STL 差 3 倍，按字节估会高估）。
     """
     # 系数必须与 mesh_repair.MEM_GB_PER_FACE 保持一致。
     #
-    # 原值 2.2e-6 严重低估：268 万面算出来 6.09GB，
-    # 实测在 6GB 上限下跑到 68% 就 OOM；
-    # 减面到 60 万面才能完整跑完（186 秒）。
-    # 真实开销主要来自非流形边的邻接表，拓扑越烂系数越高。
-    MEM_GB_PER_FACE = 8.0e-6
+    # 历史：早先 268 万面 OOM，把系数从 2.2e-6 一路调到 8e-6，
+    # 结果 6GB 预算只允许 72.7 万面 —— 过度保守，
+    # 用户填 90 万面也被强行减面。
+    # 向量化优化后重新实测，真实系数 3.5e-6。
+    MEM_GB_PER_FACE = 3.5e-6
 
     # 关键：repair() 内部会自动减面，调度器不该按「原始面数」估内存。
-    # 按原始面数估 268 万面 = 21.68GB，直接超过预算 5.5GB，
-    # 任务会永远排不上 —— 用户看到的就是「内存不足」。
+    # 按原始面数估 268 万面会远超预算，任务永远排不上。
     #
     # 封顶依据用 MEM_BUDGET_GB（不是 MEM_HARD_CAP_GB）：
-    # 预算才是调度器能否启动的判据，取硬上限会让 est=6.0 > budget=5.5 仍然排队。
+    # 预算才是调度器能否启动的判据。
     cap_gb = min(MEM_HARD_CAP_GB, MEM_BUDGET_GB)
     safe_faces = int(max(0.0, cap_gb - 0.18) / MEM_GB_PER_FACE)
 
