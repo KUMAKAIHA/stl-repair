@@ -32,6 +32,36 @@ MEM_RESERVE_GB = float(os.environ.get("STLREPAIR_MEM_RESERVE_GB", "3.5"))
 MEM_HARD_CAP_GB = float(os.environ.get("STLREPAIR_MEM_HARD_CAP_GB", "13"))
 
 
+def _clamp_config() -> None:
+    """启动时校正内存配置，避免「配置 128G、机器只有 11G」这种致命误配。
+
+    不直接报错退出 —— 服务还得能跑。做法是把超配的值压到物理内存以内，
+    并打一条醒目的日志，让运维在 `docker logs` 里能看到。
+    """
+    global MEM_BUDGET_GB, MEM_HARD_CAP_GB
+    try:
+        avail = _mem_available_gb()
+    except Exception:
+        return
+    if avail <= 0:
+        return
+
+    ceiling = avail * 0.90
+    changed = []
+
+    if MEM_BUDGET_GB > ceiling:
+        changed.append(f"MEM_BUDGET_GB {MEM_BUDGET_GB:.1f} → {ceiling:.1f}")
+        MEM_BUDGET_GB = ceiling
+    if MEM_HARD_CAP_GB > ceiling:
+        changed.append(f"MEM_HARD_CAP_GB {MEM_HARD_CAP_GB:.1f} → {ceiling:.1f}")
+        MEM_HARD_CAP_GB = ceiling
+
+    if changed:
+        print("[task_runner] ⚠ 内存配置超过物理可用量，已自动压到 90%："
+              + "; ".join(changed)
+              + f"（当前可用 {avail:.1f}GB）", flush=True)
+
+
 def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
     """估算单次修复的内存峰值（GB）。
 
@@ -46,23 +76,40 @@ def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
     """
     # 系数必须与 mesh_repair.MEM_GB_PER_FACE 保持一致。
     #
-    # 历史：早先 268 万面 OOM，把系数从 2.2e-6 一路调到 8e-6，
-    # 结果 6GB 预算只允许 72.7 万面 —— 过度保守，
-    # 用户填 90 万面也被强行减面。
-    # 向量化优化后重新实测，真实系数 3.5e-6。
-    MEM_GB_PER_FACE = 3.5e-6
+    # 实测（268 万面全精度，容器限 6.5GB）：
+    #   load+weld 1.84G → _cleanup 1.87G → _fill_holes 2.20G
+    #   → _fix_normals 3.28G → _remove_bodies 3.87G
+    # 拟合 ≈ 1.38e-6，取 1.45e-6 留余量。
+    #
+    # 历史：早先 OOM 时调到 8e-6（268 万面估 21.7GB），
+    # 导致任务排不上队、或被砍到 62 万面。那次 OOM 的真因是
+    # _weld/_fix_normals 实现低效，向量化后峰值已降到 3.87GB。
+    MEM_GB_PER_FACE = 1.45e-6
 
     # 关键：repair() 内部会自动减面，调度器不该按「原始面数」估内存。
     # 按原始面数估 268 万面会远超预算，任务永远排不上。
     #
     # 封顶依据用 MEM_BUDGET_GB（不是 MEM_HARD_CAP_GB）：
     # 预算才是调度器能否启动的判据。
-    cap_gb = min(MEM_HARD_CAP_GB, MEM_BUDGET_GB)
+    # ---- 关键：配置值必须与「实际物理内存」取小 ----
+    #
+    # 如果部署时把 STLREPAIR_MEM_BUDGET_GB 设成 128（机器实际只有 11GB），
+    # 按原逻辑 cap_gb=128 会让调度器放行任意大任务，
+    # 后果是内核 OOM killer 随机杀进程（包括其他容器），比直接报错更糟。
+    #
+    # 这里用 MemAvailable 做硬约束：预算再大也不能超过实际可用内存的 90%。
+    real_avail = _mem_available_gb()
+    phys_budget = real_avail * 0.90
+    cap_gb = min(MEM_HARD_CAP_GB, MEM_BUDGET_GB, phys_budget)
+
+    # 二次保险：即便上面算出来仍偏大，也按当前可用内存兜底
+    if cap_gb <= 0:
+        return 0.0
     safe_faces = int(max(0.0, cap_gb - 0.18) / MEM_GB_PER_FACE)
 
     if faces > 0:
         eff = min(int(faces), safe_faces)
-        return round(0.18 + eff * MEM_GB_PER_FACE, 2)
+        return round(min(0.18 + eff * MEM_GB_PER_FACE, phys_budget), 2)
     f = max(1.0, int(input_bytes) / 50.0)     # 退回按 STL 的 50 字节/面估
     eff = min(f, safe_faces)
     return round(0.18 + eff * MEM_GB_PER_FACE, 2)
@@ -78,6 +125,10 @@ def _mem_available_gb() -> float:
     except Exception:
         pass
     return 999.0
+
+
+# 配置校正在 _mem_available_gb 定义之后执行
+_clamp_config()
 
 
 class TaskRunner:
@@ -161,8 +212,16 @@ class TaskRunner:
                 self._running[job_id] = mem_gb
             try:
                 # args = (path, filename, options, outdir)；mem_limit 单独传
+                #
+                # 子进程的 RLIMIT_AS 取「任务估算 + 2GB 余量」，但绝不能超过
+                # 物理可用内存的 90%。否则把 MEM_HARD_CAP_GB 误设成 128 时，
+                # 子进程会拿到 130G 的地址空间上限 —— 内核最终 OOM killer
+                # 随机杀进程（可能波及其他容器），比直接拒绝更危险。
+                phys_ceiling = _mem_available_gb() * 0.90
+                child_limit = min(mem_gb + 2.0, MEM_HARD_CAP_GB, phys_ceiling)
+                child_limit = max(child_limit, 1.0)      # 至少 1GB，否则起不来
                 fut = self._pool.submit(repair_worker.run_repair_task, job_id, *args,
-                                        mem_limit_gb=min(mem_gb + 2.0, MEM_HARD_CAP_GB))
+                                        mem_limit_gb=child_limit)
             except Exception as exc:
                 with self._cv:
                     self._running.pop(job_id, None)

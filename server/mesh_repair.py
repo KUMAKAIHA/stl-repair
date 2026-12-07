@@ -1888,7 +1888,21 @@ def _cluster_decimate_meshlab(m: trimesh.Trimesh, max_faces: int) -> trimesh.Tri
 # 结果 6GB 预算只能处理 72.7 万面 —— 过度保守，
 # 用户填 90 万面也会被判超限强行减面。
 # 3.5e-6 是在向量化优化（_weld/BFS 法向）之后重新测的，与当前代码匹配。
-MEM_GB_PER_FACE = 3.5e-6
+MEM_GB_PER_FACE = 1.45e-6
+
+# 系数来源（268 万面全精度实测，容器限 6.5GB）：
+#   load+weld     1.84 GB
+#   _cleanup      1.87 GB
+#   _fill_holes   2.20 GB
+#   _fix_normals  3.28 GB
+#   _remove_bodies 3.87 GB
+#   → (3.87 - 0.15) / 2,687,519 ≈ 1.38e-6
+# 取 1.45e-6 留约 5% 余量。
+#
+# 历史：早先 268 万面 OOM 就把系数调到 8e-6（估 21.7GB），
+# 导致 268 万面被砍到 62 万面 —— 白白丢 77% 细节。
+# 那次 OOM 的真实原因是 _weld/_fix_normals 的实现低效，
+# 向量化之后峰值降到 3.87GB，系数应同步下调。
 
 
 def faces_for_memory_budget(budget_gb: float) -> int:

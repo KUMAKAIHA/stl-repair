@@ -523,6 +523,12 @@ function renderResult(d, logs, advice) {
   const hasNonManifold = Number(d?.nonmanifold_edges || 0) > 0;
   const notWatertight = d?.watertight === false;
   const stillBroken = notWatertight || hasHoles || hasNonManifold;
+  /*
+   * 服务器模式是否可用：公网访问时 nginx 会把顶栏的 server 按钮整块删掉，
+   * 这里用「按钮是否存在」判断，不需要额外的后端接口。
+   * 公网下不能提示「切换到服务器模式」——用户根本点不到那个按钮。
+   */
+  const serverAvailable = !!$('#modeSwitch button[data-mode="server"]');
 
   if (advBox0 && isLocal && stillBroken) {
     const reasons = [];
@@ -530,19 +536,17 @@ function renderResult(d, logs, advice) {
     if (hasNonManifold) reasons.push(`${Number(d.nonmanifold_edges).toLocaleString()} 条非流形边`);
     if (!hasHoles && !hasNonManifold && notWatertight) reasons.push('网格不封闭');
 
-    advBox0.innerHTML = `
-      <b>本地模式未能完全修复</b>
-      <p>残留：${reasons.join('、')}。</p>
-      <p class="adv-note">
-        本地模式在浏览器里跑（Web Worker），速度快但只有纯 JS 实现，
-        无法处理非流形边和碎裂拓扑。<br>
-        <b>服务器模式</b>有 MeshLab 的非流形边修复、自动减面和体素重建，
-        能处理这类模型（结果是水密网格，但体素重建会磨平细节）。
-      </p>
-      <button type="button" id="btnSwitchServer" class="ghost-btn">
-        切换到服务器模式重新修复
-      </button>`;
+    advBox0.innerHTML = serverAvailable
+      ? `<b>本地模式未完全修复</b>
+         <p>残留 ${reasons.join('、')}。可换服务器模式重试（有 MeshLab 与体素重建）。</p>
+         <button type="button" id="btnSwitchServer" class="ghost-btn">
+           切换到服务器模式重新修复
+         </button>`
+      : `<b>本地模式未完全修复</b>
+         <p>残留 ${reasons.join('、')}。此类拓扑损坏（非流形边、碎裂）本地无法处理，
+            需在局域网内用服务器模式修复。</p>`;
     advBox0.classList.remove('hidden');
+
     const sb = $('#btnSwitchServer');
     if (sb) {
       sb.onclick = async () => {
@@ -1628,6 +1632,15 @@ $$('#modeSwitch button').forEach(btn => btn.addEventListener('click', async () =
     $('#workspace').classList.add('hidden');
     $('#resultCard').classList.add('hidden');
     $('#resultBanner').classList.add('hidden');
+    /*
+     * logBox 也要清。
+     * 否则切到本地模式后，日志区还挂着上一次「服务器模式」的处理日志，
+     * 用户会以为本地模式跑了那些步骤（如「按用户指定减面到 90 万面」）。
+     */
+    const lb = $('#logBox');
+    if (lb) lb.textContent = '';
+    const det = $('#logDetails');
+    if (det) det.open = false;
     state.before = state.after = state.beforeDiag = state.afterDiag = null;
     state.jobId = null;
     hideProgress();
