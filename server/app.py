@@ -46,7 +46,7 @@ DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))
 #   GEO_CACHE_VERSION   —— 打包格式版本（改 binary 布局时 +1）
 #   REPAIR_ALGO_VERSION —— 修复算法版本（改补洞/法向/清理逻辑时 +1）
 # 两者任一变，旧缓存自动作废。
-GEO_CACHE_VERSION = "v3"
+GEO_CACHE_VERSION = "v4"   # v4: 预览面数 200万→32万，旧缓存作废
 REPAIR_ALGO_VERSION = "r3"   # r3: 碎裂几何自动体素重建 + 收尾后复修法向
 # 子进程（spawn）需要同样的版本号来命名 geometry_after 缓存
 os.environ.setdefault("STLREPAIR_CACHE_VERSION", GEO_CACHE_VERSION)
@@ -61,6 +61,15 @@ app = FastAPI(
     # 上传上限 1GB；Starlette 默认 multipart 只留 1MB 在内存里，其余落临时文件
     max_body_size=MAX_UPLOAD + 64 * 1024 * 1024,
 )
+
+# 几何预览是 float32 顶点数组，gzip 通常能压到 1/3 左右。
+# 32 万面 ≈ 23MB → gzip 后约 8MB，弱网下差别很明显。
+# minimum_size 设 64KB：小模型的预览本来就只有几百 KB，压缩反而增加 CPU 开销。
+try:
+    from starlette.middleware.gzip import GZipMiddleware
+    app.add_middleware(GZipMiddleware, minimum_size=64 * 1024, compresslevel=6)
+except Exception:      # starlette 版本太旧就跳过，不影响功能
+    pass
 
 
 @app.on_event("startup")
@@ -434,10 +443,37 @@ async def upload(file: UploadFile = File(...)):
 def repair(job_id: str, options: str = Form("{}")):
     """提交修复任务（异步）。立即返回，用 /api/repair/{id}/status 轮询进度。"""
     meta = read_meta(job_id)
+
+    # 参数变更检测。
+    #
+    # 原来只要 status=="repaired" 就直接返回旧结果，导致用户改了
+    # 「减面到 / 体素重建 / 平滑」之后再点修复毫无反应（还用旧缓存）。
+    # 现在比对 options 指纹，不同则作废旧结果重新跑。
+    def _opts_key(o) -> str:
+        import hashlib as _h
+        try:
+            s = json.dumps(o or {}, sort_keys=True, ensure_ascii=False)
+        except Exception:
+            s = "{}"
+        return _h.sha1(s.encode("utf-8")).hexdigest()[:12]
+
+    try:
+        _new_opts = json.loads(options or "{}")
+        if not isinstance(_new_opts, dict):
+            _new_opts = {}
+    except Exception:
+        _new_opts = {}
+
     if meta.get("status") == "repaired":
-        resp = dict(meta)
-        resp.pop("logs", None)
-        return resp
+        if _opts_key(meta.get("options") or {}) == _opts_key(_new_opts):
+            resp = dict(meta)
+            resp.pop("logs", None)
+            return resp
+        # 参数变了：作废旧结果，继续往下重新修复
+        meta["status"] = "uploaded"
+        meta.pop("repaired_at", None)
+        meta.pop("after", None)
+        write_meta(job_id, meta)
     if _runner.state(job_id) in ("queued", "running"):
         return {"id": job_id, "status": "accepted",
                 "queue_position": _runner.position(job_id),

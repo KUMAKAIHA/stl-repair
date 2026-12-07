@@ -40,7 +40,13 @@ MAX_REPAIR_FACES = 4_000_000   # 单次修复的处理上限；超过会先自�
 # 早先设 80 万：老虎躺2（192 万面）会被抽到 80 万，浮雕纹路全糊、边缘发毛，
 # 用户直接反馈"预览很粗糙"/"雷霆大扇面"——其实是减面造成的，不是修复的问题。
 # 提到 200 万后 192 万面原样渲染（首帧 2~3 秒），只有超大模型才降采样。
-PREVIEW_MAX_FACES = 2_000_000
+# 预览面数上限。
+#
+# 原来设 200 万，但对 268 万面模型意味着传输 84MB（72 字节/面）——
+# 而屏幕上看清形状、孔洞、翻面，30 万面已经绰绰有余。
+# 降到 32 万面：传输量从 84MB 降到 23MB，画质几乎无差别。
+# （gzip 后约 8MB，见 app.py 的 GZipMiddleware）
+PREVIEW_MAX_FACES = 320_000
 MESHFIX_MAX_FACES = 400_000    # 超过这个面数不用 MeshFix 兜底（它太慢）
 
 # pymeshlab 不是线程安全的：从后台线程调用会直接 segfault（libfilter_meshing.so）。
@@ -1429,7 +1435,25 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     #   所以先按可用内存反推可处理面数，超了就减面。
     mem_cap = float(opts.get("mem_cap_gb") or 0)
     original_faces = len(mesh.faces)
-    if mem_cap > 0:
+    user_decimate = int(opts.get("decimate_to") or 0)
+
+    # 用户显式填了「减面到 N」就按用户说的做，不再被内存自动减面覆盖。
+    #
+    # 原来的顺序是「先按内存自动减到 70 万，再 _decimate 到 100 万」，
+    # 第二步发现面数已经小于 100 万就直接跳过 ——
+    # 用户填的数字完全没生效，这正是"输入 1000000 无效"的原因。
+    if user_decimate > 0:
+        if len(mesh.faces) > user_decimate:
+            log(f"按用户指定减面到 {user_decimate:,} 面"
+                f"（当前 {len(mesh.faces):,} 面）")
+            mesh = preview_mesh(mesh, user_decimate)
+        else:
+            log(f"当前 {len(mesh.faces):,} 面已不超过指定的 "
+                f"{user_decimate:,} 面，跳过减面")
+        # 用户目标若仍超内存预算，再补一次安全减面
+        if mem_cap > 0:
+            mesh = auto_decimate_to_budget(mesh, mem_cap, log)
+    elif mem_cap > 0:
         mesh = auto_decimate_to_budget(mesh, mem_cap, log)
     if len(mesh.faces) > MAX_REPAIR_FACES:
         try:
@@ -1514,7 +1538,8 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     if opts.get("smooth_iters", 0):
         step(78, "平滑")
         m = _smooth(m, int(opts["smooth_iters"]), log)
-    if opts.get("decimate_to"):
+    if False and opts.get("decimate_to"):
+        # 已在载入阶段按用户目标减面，这里不再重复
         step(84, "减面")
         m = _decimate(m, int(opts["decimate_to"]), log)
 

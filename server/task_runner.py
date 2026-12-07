@@ -50,10 +50,22 @@ def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
     # 减面到 60 万面才能完整跑完（186 秒）。
     # 真实开销主要来自非流形边的邻接表，拓扑越烂系数越高。
     MEM_GB_PER_FACE = 8.0e-6
+
+    # 关键：repair() 内部会自动减面，调度器不该按「原始面数」估内存。
+    # 按原始面数估 268 万面 = 21.68GB，直接超过预算 5.5GB，
+    # 任务会永远排不上 —— 用户看到的就是「内存不足」。
+    #
+    # 封顶依据用 MEM_BUDGET_GB（不是 MEM_HARD_CAP_GB）：
+    # 预算才是调度器能否启动的判据，取硬上限会让 est=6.0 > budget=5.5 仍然排队。
+    cap_gb = min(MEM_HARD_CAP_GB, MEM_BUDGET_GB)
+    safe_faces = int(max(0.0, cap_gb - 0.18) / MEM_GB_PER_FACE)
+
     if faces > 0:
-        return round(0.18 + faces * MEM_GB_PER_FACE, 2)
+        eff = min(int(faces), safe_faces)
+        return round(0.18 + eff * MEM_GB_PER_FACE, 2)
     f = max(1.0, int(input_bytes) / 50.0)     # 退回按 STL 的 50 字节/面估
-    return round(0.18 + f * MEM_GB_PER_FACE, 2)
+    eff = min(f, safe_faces)
+    return round(0.18 + eff * MEM_GB_PER_FACE, 2)
 
 
 def _mem_available_gb() -> float:
