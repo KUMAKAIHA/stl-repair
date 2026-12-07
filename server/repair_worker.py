@@ -55,6 +55,11 @@ def run_repair_task(job_id: str, path: str, filename: str,
     """
     if mem_limit_gb > 0:
         _apply_mem_limit(mem_limit_gb)
+        # 把内存上限传给 repair()，让它在载入后就按预算决定是否减面。
+        # 否则 268 万面（估算 6.09GB）会绕过 MAX_REPAIR_FACES(4M)
+        # 跑到中途被 cgroup OOM 杀掉，用户只看到"修复失败"。
+        options = dict(options or {})
+        options.setdefault("mem_cap_gb", mem_limit_gb)
     t0 = time.time()
     write_progress(outdir, 2, "读取文件", t0)
 
@@ -66,7 +71,9 @@ def run_repair_task(job_id: str, path: str, filename: str,
     except MemoryError:
         payload = {
             "ok": False,
-            "error": "内存不足：模型过大，请先减面再修复",
+            "error": (f"内存不足：模型需要超过 {mem_limit_gb or '?'}GB。"
+                      f"建议勾选「减面到」把面数降到 100 万以内，"
+                      f"或改用「体素重建」。"),
             "error_kind": "memory",
             "elapsed": round(time.time() - t0, 2),
         }

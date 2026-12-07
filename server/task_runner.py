@@ -43,10 +43,17 @@ def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
 
     优先用面数（OBJ 的文件体积和面数关系与 STL 差 3 倍，按字节估会高估）。
     """
+    # 系数必须与 mesh_repair.MEM_GB_PER_FACE 保持一致。
+    #
+    # 原值 2.2e-6 严重低估：268 万面算出来 6.09GB，
+    # 实测在 6GB 上限下跑到 68% 就 OOM；
+    # 减面到 60 万面才能完整跑完（186 秒）。
+    # 真实开销主要来自非流形边的邻接表，拓扑越烂系数越高。
+    MEM_GB_PER_FACE = 8.0e-6
     if faces > 0:
-        return round(0.18 + faces * 2.2e-6, 2)
+        return round(0.18 + faces * MEM_GB_PER_FACE, 2)
     f = max(1.0, int(input_bytes) / 50.0)     # 退回按 STL 的 50 字节/面估
-    return round(0.18 + f * 2.2e-6, 2)
+    return round(0.18 + f * MEM_GB_PER_FACE, 2)
 
 
 def _mem_available_gb() -> float:
@@ -76,6 +83,8 @@ class TaskRunner:
         self._running: Dict[str, float] = {}
         # 最近完成状态（供 /status 快速判断）
         self._done: Dict[str, Tuple[str, float]] = {}
+        # 失败原因：job_id -> (message, kind)
+        self._last_error: Dict[str, Tuple[str, str]] = {}
         self._started = False
         self._dispatcher: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -154,9 +163,27 @@ class TaskRunner:
         with self._cv:
             self._running.pop(job_id, None)
             try:
-                ok = "done" if (fut.result() or {}).get("ok") else "error"
-            except Exception:
+                res = fut.result() or {}
+                ok = "done" if res.get("ok") else "error"
+                # 记录失败原因，供 /status 展示（原来直接吞掉，用户只看到"修复失败"）
+                if not res.get("ok"):
+                    self._last_error[job_id] = (
+                        res.get("error") or "修复失败",
+                        res.get("error_kind") or "unknown",
+                    )
+            except Exception as exc:
                 ok = "error"
+                # 进程被 OOM/SIGKILL 杀掉时，worker 来不及写 result.json，
+                # fut.result() 抛 BrokenProcessPool。这里转成可读信息。
+                name = type(exc).__name__
+                if "Broken" in name or "Terminated" in name or "Killed" in str(exc):
+                    msg = ("修复进程被系统终止（很可能是内存不足）。"
+                           "建议勾选「减面到」把面数降到 100 万以内再试。")
+                    kind = "oom"
+                else:
+                    msg = f"修复进程异常：{name}: {exc}"
+                    kind = "worker"
+                self._last_error[job_id] = (msg, kind)
             self._done[job_id] = (ok, time.time())
             if len(self._done) > 500:
                 cutoff = time.time() - 3600

@@ -551,7 +551,15 @@ def repair_status(job_id: str):
             "advice": meta.get("advice"),
         })
     elif st == "error":
-        out["error"] = meta.get("error") or "修复失败"
+        # 优先用调度器记下的真实原因（进程被 OOM 杀掉时 meta 里没有 error）
+        reason, kind = "", ""
+        try:
+            reason, kind = _runner._last_error.get(job_id, ("", ""))
+        except Exception:
+            pass
+        out["error"] = meta.get("error") or reason or "修复失败"
+        if kind:
+            out["error_kind"] = kind
         out["trace"] = (meta.get("error_trace") or "")[-1500:]
     return out
 

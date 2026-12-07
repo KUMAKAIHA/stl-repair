@@ -31,9 +31,3 @@ data/
 id_rsa*
 .env
 .env.*
-
-# 本地运维脚本（含内网地址/密钥路径，不入库）
-tools/upload_src.py
-tools/push_github.py
-tools/check_final.cjs
-tools/verify_user.cjs

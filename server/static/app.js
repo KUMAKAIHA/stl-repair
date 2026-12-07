@@ -511,6 +511,52 @@ function renderResult(d, logs, advice) {
   $('#resultCard').classList.remove('hidden');
 
   /*
+   * 本地模式修不好时的服务器引导。
+   *
+   * 本地（Web Worker + 纯 JS）速度快，但没有 MeshLab 的非流形边修复
+   * 和体素重建能力。遇到「非流形边极多」或「碎裂成多块」的模型，
+   * 本地只能报告缺陷、无法真正修好——此时应引导用户切到服务器模式。
+   */
+  const advBox0 = $('#repairAdvice');
+  const isLocal = state.mode === 'local';
+  const hasHoles = Number(d?.holes || 0) > 0;
+  const hasNonManifold = Number(d?.nonmanifold_edges || 0) > 0;
+  const notWatertight = d?.watertight === false;
+  const stillBroken = notWatertight || hasHoles || hasNonManifold;
+
+  if (advBox0 && isLocal && stillBroken) {
+    const reasons = [];
+    if (hasHoles) reasons.push(`${d.holes} 处孔洞`);
+    if (hasNonManifold) reasons.push(`${Number(d.nonmanifold_edges).toLocaleString()} 条非流形边`);
+    if (!hasHoles && !hasNonManifold && notWatertight) reasons.push('网格不封闭');
+
+    advBox0.innerHTML = `
+      <b>本地模式未能完全修复</b>
+      <p>残留：${reasons.join('、')}。</p>
+      <p class="adv-note">
+        本地模式在浏览器里跑（Web Worker），速度快但只有纯 JS 实现，
+        无法处理非流形边和碎裂拓扑。<br>
+        <b>服务器模式</b>有 MeshLab 的非流形边修复、自动减面和体素重建，
+        能处理这类模型（结果是水密网格，但体素重建会磨平细节）。
+      </p>
+      <button type="button" id="btnSwitchServer" class="ghost-btn">
+        切换到服务器模式重新修复
+      </button>`;
+    advBox0.classList.remove('hidden');
+    const sb = $('#btnSwitchServer');
+    if (sb) {
+      sb.onclick = async () => {
+        const btn = $('#modeSwitch button[data-mode="server"]');
+        if (btn) btn.click();
+        await new Promise(r => setTimeout(r, 300));
+        const rb = $('#btnRepair');
+        if (rb) rb.click();
+      };
+    }
+    return;   // 优先展示这条引导，不再叠加体素建议
+  }
+
+  /*
    * 修复建议（不自动执行）。
    * 体素重建能强行封闭碎裂模型，但会把曲面细节磨平 ——
    * 锐边、铭文、薄壁都会变圆钝，所以只提示，由用户自己决定。

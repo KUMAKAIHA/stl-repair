@@ -14,11 +14,11 @@
     <em>STL / OBJ</em>
   </div>
   <div class="mode-switch" id="modeSwitch">
-    <button data-mode="local" class="active" title="在你的浏览器里计算，文件不外传">
-      <b>本地模式</b><small>浏览器内计算 · 不上传</small>
+    <button data-mode="local" class="active" title="在你的浏览器里计算，文件不外传。适合拓扑基本健康的模型">
+      <b>本地模式</b><small>浏览器内计算 · 不上传 · 快</small>
     </button>
-    <button data-mode="server" title="用服务器 CPU 高精度修复（MeshLab + MeshFix）">
-      <b>服务器模式</b><small>高精度 · 快 2-4 倍</small>
+    <button data-mode="server" title="用服务器 CPU 跑 MeshLab，能处理本地修不好的撕裂/非流形网格">
+      <b>服务器模式</b><small>更强修复力 · 需上传</small>
     </button>
   </div>
 </header>
@@ -182,18 +182,23 @@
     <div class="grid3">
       <div>
         <h4>本地模式（默认）</h4>
-        <p>在你的浏览器里计算，<b>文件不上传</b>。适合涉密模型、多人各自使用。
-           662MB / 392 万面实测约 50 秒。</p>
+        <p>在你的浏览器里计算，<b>文件不上传</b>，速度最快
+           （268 万面约 9 秒）。<br>
+           适合：<b>孔洞、翻面、重复面、碎块</b>这类局部缺陷，
+           以及涉密模型、批量快速过滤。</p>
       </div>
       <div>
         <h4>服务器模式</h4>
-        <p>用服务器 CPU 跑 MeshLab + MeshFix，<b>快 2-4 倍</b>，能处理本地版搞不定的
-           极端破碎网格（MeshFix 兜底）、支持体素重建 / 减面 / 平滑。</p>
+        <p>用服务器 CPU 跑 MeshLab + MeshFix，<b>能修复本地做不了的情况</b>：<br>
+           非流形边（本地无法处理）、自动减面（超大模型不再爆内存）、
+           体素重建（强制水密）。<br>
+           代价：需要上传文件，耗时约为本地的 2 倍。</p>
       </div>
       <div>
-        <h4>什么时候必须用服务器</h4>
-        <p>模型撕裂严重、需要完全水密；或超过 300MB 的大模型；
-           或需要减面/平滑/体素重建这些服务端能力。</p>
+        <h4>什么时候用服务器</h4>
+        <p>本地模式跑完仍报<b>「非流形边」或「网格不封闭」</b>时，
+           切到服务器模式重试——这是它的主要用途。<br>
+           另外：超过 300MB 的大模型、需要减面/平滑/体素重建时也必须用服务器。</p>
       </div>
     </div>
 

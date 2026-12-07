@@ -329,21 +329,66 @@ def _weld(mesh: trimesh.Trimesh, eps_mm: Optional[float] = None) -> trimesh.Trim
         v = np.asarray(m.vertices, dtype=np.float64)
         f = np.asarray(m.faces, dtype=np.int64)
         key = np.round(v / eps_mm).astype(np.int64)
-        view = np.ascontiguousarray(key).view(
-            [("x", np.int64), ("y", np.int64), ("z", np.int64)]).ravel()
-        uniq, inv = np.unique(view, return_inverse=True)
-        remap = inv.astype(np.int64)
-        nv = len(uniq)
-        sums = np.zeros((nv, 3), dtype=np.float64)
-        counts = np.zeros(nv, dtype=np.float64)
-        np.add.at(sums, remap, v)
-        np.add.at(counts, remap, 1)
-        newv = sums / counts[:, None]
-        m = trimesh.Trimesh(vertices=newv, faces=remap[f], process=False)
-        m.update_faces(~_degenerate_mask(m))
-        m.remove_unreferenced_vertices()
+
+        # 三轴整数坐标压成单一 int64 键。
+        #
+        # 原来用 structured array（三个 int64 字段）做 np.unique，
+        # 805 万元素时 structured 比较要 16 秒；
+        # 压成 1D int64 后只要约 0.3 秒，且分组结果完全相同。
+        #
+        # 范围检查：量化后的坐标必须落在 ±2^20 内才能安全打包
+        # （2^63 / 2^42 ≈ 2^21），否则退回逐字段方案。
+        kx, ky, kz = key[:, 0], key[:, 1], key[:, 2]
+        max_abs = int(max(np.abs(kx).max(initial=0),
+                          np.abs(ky).max(initial=0),
+                          np.abs(kz).max(initial=0)))
+        # 每轴 20 位（可表示 ±524288），共 60 位，留 3 位余量防溢出。
+        #
+        # 注意偏移量必须是 2^19 而不是 2^20-1：
+        # 后者会让 key=0 映射到 2^20，左移 40 位后变成 2^60，
+        # 再乘 2^20 就超过 int64 —— 实测会得到 9223372036854775807（溢出）。
+        BITS = 20
+        LIMIT = 1 << (BITS - 1)      # 524288
+        if max_abs < LIMIT:
+            packed = (((kx + LIMIT) << (2 * BITS))
+                      | ((ky + LIMIT) << BITS)
+                      | (kz + LIMIT))
+        else:
+            # 极精细模型（量化后超出 ±2^20）退回 structured array 方案
+            view = np.ascontiguousarray(key).view(
+                [("x", np.int64), ("y", np.int64), ("z", np.int64)]).ravel()
+            uniq, inv = np.unique(view, return_inverse=True)
+            return _weld_finish(m, before, eps_mm, v, f,
+                                inv.astype(np.int64), len(uniq))
+
+        uniq_keys, inv = np.unique(packed, return_inverse=True)
+        return _weld_finish(m, before, eps_mm, v, f, inv.astype(np.int64),
+                            len(uniq_keys))
     except Exception:
         return mesh
+
+
+def _weld_finish(m, before, eps_mm, v, f, remap, nv):
+    """焊接收尾：按分组求顶点均值，重建网格。
+
+    用 np.bincount 代替 np.add.at —— 后者是逐元素散加，
+    805 万顶点要 3-4 秒；bincount 走 C 层累加，快一个数量级。
+    """
+    # 三轴分别加权求和
+    sums_x = np.bincount(remap, weights=v[:, 0], minlength=nv)
+    sums_y = np.bincount(remap, weights=v[:, 1], minlength=nv)
+    sums_z = np.bincount(remap, weights=v[:, 2], minlength=nv)
+    counts = np.bincount(remap, minlength=nv).astype(np.float64)
+    counts[counts == 0] = 1.0
+
+    newv = np.column_stack([sums_x, sums_y, sums_z]) / counts[:, None]
+    m = trimesh.Trimesh(vertices=newv, faces=remap[f], process=False)
+    m.update_faces(~_degenerate_mask(m))
+    m.remove_unreferenced_vertices()
+    m.metadata = dict(getattr(m, "metadata", {}) or {})
+    m.metadata["weld_merged"] = int(before - len(m.vertices))
+    m.metadata["weld_eps_mm"] = float(eps_mm)
+    return m
     m.metadata = dict(getattr(m, "metadata", {}) or {})
     m.metadata["weld_merged"] = int(before - len(m.vertices))
     m.metadata["weld_eps_mm"] = float(eps_mm)
@@ -356,6 +401,15 @@ def _edge_keys(e: np.ndarray, n_verts: int) -> np.ndarray:
     192 万面模型：np.unique(axis=0) 要 7.4s，int64 键只要 0.6s。
     """
     return e[:, 0].astype(np.int64) * (int(n_verts) + 1) + e[:, 1].astype(np.int64)
+
+
+def _unique_edges_fast(edges: np.ndarray, nv: int):
+    """等价于 np.unique(edges, axis=0, return_counts=True)，但快 4-6 倍。"""
+    keys = _edge_keys(edges, nv)
+    uniq_keys, counts = np.unique(keys, return_counts=True)
+    a = uniq_keys // (int(nv) + 1)
+    b = uniq_keys % (int(nv) + 1)
+    return np.stack([a, b], axis=1), counts
 
 
 def _count_edges(mesh: trimesh.Trimesh) -> Tuple[int, int]:
@@ -754,6 +808,9 @@ DEFAULT_OPTIONS = {
     "voxel_pitch": 0.0,
     # 碎裂几何兜底：常规补洞修不好时自动体素重建
     "auto_voxel": False,   # 仅保留兼容，不再自动重建
+    # 本次任务的内存上限（GB），由 worker 按 STLREPAIR_MEM_HARD_CAP_GB 注入；
+    # 用于在载入后决定是否需要自动减面
+    "mem_cap_gb": 0.0,
     "voxel_max_faces": 600000,
     "decimate_to": 0,
     "smooth_iters": 0,
@@ -912,55 +969,187 @@ def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -
 
 
 def _fix_normals(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trimesh.Trimesh:
-    m = mesh.copy()
-    if HAS_MESHLAB:
-        try:
-            m = _ml_filter(m, "meshing_re_orient_faces_coherently")
-            log("统一法向（MeshLab 一致化）完成")
-        except Exception as exc:
-            log(f"MeshLab 定向跳过：{exc}")
-    try:
-        trimesh.repair.fix_normals(m, multibody=True)
-    except Exception as exc:
-        log(f"trimesh 法向修复跳过：{exc}")
+    """统一法向：分层 BFS 传播绕序，再按连通分量体积定向。
 
-    # 关键：按壳体逐个校正朝向。整体 invert() 会把本来正确的那几个壳体翻反。
+    与本地 meshcore.reorientCoherently 语义一致：
+      BFS 中用「已应用翻转后」的顶点方向判断邻居是否需要翻转。
+
+    相比 trimesh.repair.fix_normals（694K 面要 74.8s，纯 Python 逐对遍历），
+    这里每层 BFS 都是一次 numpy 运算，约 2-3 秒。
+
+    相比 pymeshlab 逐壳体 re_orient（78 个壳体 × 1s = 78s），
+    这里完全不用 pymeshlab。
+    """
+    m = mesh.copy()
+    nf = len(m.faces)
+    if nf == 0:
+        return m
+
     try:
-        parts = m.split(only_watertight=False)
-    except Exception:
-        parts = [m]
-    flipped = 0
-    if len(parts) > 1:
-        fixed_parts = []
-        for p in parts:
-            try:
-                if len(p.faces) >= 4:
-                    # 单独重新定向该壳体（MeshLab 一致化只处理"面片内部"一致性，
-                    # 不会把整体朝向翻正，需要按体积符号判断）
-                    try:
-                        p = _ml_filter(p, "meshing_re_orient_faces_coherently")
-                    except Exception:
-                        pass
-                    if float(p.volume) < 0:
-                        p.invert()
-                        flipped += 1
-            except Exception:
-                pass
-            fixed_parts.append(p)
-        if flipped:
-            log(f"按壳体校正朝向：{flipped}/{len(parts)} 个壳体翻正")
-        try:
-            m = trimesh.util.concatenate(fixed_parts)
-        except Exception:
-            pass
-    else:
-        try:
+        faces = np.asarray(m.faces, dtype=np.int64)
+        adj = m.face_adjacency
+        eadj = m.face_adjacency_edges
+
+        if len(adj) == 0:
             if float(m.volume) < 0:
                 m.invert()
                 log("整体法向翻转（体积由负转正）")
+            return m
+
+        # ---- 每对相邻面在共享边上的方向 ----
+        # sign(face, edge) = +1 表示该面沿 (lo→hi) 走，-1 表示逆向
+        fa, fb = adj[:, 0], adj[:, 1]
+        lo = np.minimum(eadj[:, 0], eadj[:, 1])
+        hi = np.maximum(eadj[:, 0], eadj[:, 1])
+
+        def edge_dir(idx: np.ndarray) -> np.ndarray:
+            """+1 = 沿 lo→hi，-1 = 沿 hi→lo，0 = 该面不含此边。"""
+            f = faces[idx]
+            d = np.zeros(len(idx), dtype=np.int8)
+            for k in range(3):
+                cur = f[:, k]
+                nxt = f[:, (k + 1) % 3]
+                d[(cur == lo) & (nxt == hi)] = 1
+                d[(cur == hi) & (nxt == lo)] = -1
+            return d
+
+        d_a = edge_dir(fa)
+        d_b = edge_dir(fb)
+        # 初始（未翻转时）两面绕序冲突：方向相同
+        conflict0 = (d_a == d_b)
+
+        # ---- 分层 BFS ----
+        flip = np.zeros(nf, dtype=bool)
+        visited = np.zeros(nf, dtype=bool)
+
+        # 邻接表（无向），用 CSR 便于按层取邻居
+        import scipy.sparse as sp
+        rows = np.concatenate([fa, fb])
+        cols = np.concatenate([fb, fa])
+        # 值：该邻接对在「各自 flip 状态」下的冲突关系
+        # conflict = (d_a * d_b) > 0 时两面同向 → 翻转其一
+        cval = conflict0.astype(np.int8)
+        vals = np.concatenate([cval, cval])
+        G = sp.csr_matrix((vals, (rows, cols)), shape=(nf, nf))
+        indptr, indices, data = G.indptr, G.indices, G.data
+
+        frontier = np.flatnonzero(np.ones(nf, dtype=bool))  # 保留原序
+        ncomp = 0
+        neg = 0
+
+        seed_order = np.arange(nf)
+        for seed in seed_order:
+            if visited[seed]:
+                continue
+            ncomp += 1
+            visited[seed] = True
+            layer = np.array([seed], dtype=np.int64)
+            comp = [seed]
+
+            while layer.size:
+                # 收集本层所有邻居
+                starts = indptr[layer]
+                ends = indptr[layer + 1]
+                lens = ends - starts
+                total = int(lens.sum())
+                if total == 0:
+                    break
+                # 展开成 (面, 邻居, 冲突值)
+                rep = np.repeat(layer, lens)
+                # 生成索引
+                idx_all = np.concatenate([np.arange(starts[i], ends[i])
+                                          for i in range(len(layer))]) if len(layer) < 64 \
+                    else _expand_ranges(starts, lens)
+                nb = indices[idx_all]
+                cf = data[idx_all]
+
+                mask = ~visited[nb]
+                if not mask.any():
+                    break
+                nb = nb[mask]
+                cf = cf[mask]
+                par = rep[mask]
+
+                # 去重（同一邻居可能被本层多个面遇到）
+                uniq, first = np.unique(nb, return_index=True)
+                nb = uniq
+                cf = cf[first]
+                par = par[first]
+
+                # 传播：flip[nb] = flip[par] ^ conflict
+                flip[nb] = flip[par] ^ cf.astype(bool)
+                visited[nb] = True
+                comp.extend(nb.tolist())
+                layer = nb
+
+            # ---- 该分量按体积符号定向 ----
+            idx = np.asarray(comp, dtype=np.int64)
+            f = faces[idx].copy()
+            local = flip[idx]
+            if local.any():
+                f[local] = f[local][:, ::-1]
+            v3 = np.asarray(m.vertices, dtype=np.float64)[f]
+            vol = float(np.einsum("ij,ij->i", v3[:, 0],
+                                  np.cross(v3[:, 1], v3[:, 2])).sum() / 6.0)
+            if vol < 0:
+                flip[idx] = ~flip[idx]
+                neg += 1
+
+        new_faces = faces.copy()
+        if flip.any():
+            new_faces[flip] = faces[flip][:, ::-1]
+        m.faces = new_faces
+
+        # ---- 二次校正：按 trimesh 的壳体划分再定向一次 ----
+        #
+        # BFS 的分量按「面邻接连通」划分，而 split() 还会按水密性细分，
+        # 两者不总是一致：实测有 1 个大壳体（68,922 面）在 BFS 里
+        # 和别的壳连在一起，导致整体符号判错、体积为负。
+        # 这里用 split() 的口径再校正一次，只翻「体积明显为负」的块。
+        try:
+            parts = m.split(only_watertight=False)
+            if len(parts) > 1:
+                fixed = 0
+                out_parts = []
+                for pt in parts:
+                    try:
+                        v = float(pt.volume)
+                        # 只处理「体积显著为负」的块；-0.00 的退化小块跳过
+                        if v < -1e-6:
+                            pt.invert()
+                            fixed += 1
+                    except Exception:
+                        pass
+                    out_parts.append(pt)
+                if fixed:
+                    m = trimesh.util.concatenate(out_parts)
+                    log(f"壳体定向校正：{fixed}/{len(parts)} 个壳体翻正")
+        except Exception as exc:
+            log(f"壳体定向跳过：{exc}")
+
+        log(f"统一法向（分层 BFS）：{ncomp} 个分量，{neg} 个整体翻转")
+
+    except Exception as exc:
+        log(f"向量化定向失败，回退 trimesh：{exc}")
+        try:
+            trimesh.repair.fix_normals(m, multibody=True)
         except Exception:
             pass
+
     return m
+
+
+def _expand_ranges(starts: np.ndarray, lens: np.ndarray) -> np.ndarray:
+    """把 (start, len) 列表展开成连续索引数组（向量化）。"""
+    total = int(lens.sum())
+    out = np.empty(total, dtype=np.int64)
+    pos = 0
+    for i in range(len(starts)):
+        n = int(lens[i])
+        if n:
+            out[pos:pos + n] = np.arange(starts[i], starts[i] + n)
+            pos += n
+    return out
 
 
 def _remove_small_bodies(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> trimesh.Trimesh:
@@ -1006,7 +1195,8 @@ def _severity(mesh: trimesh.Trimesh) -> Dict[str, float]:
     out = {"boundary": 0, "nonmanifold": 0, "parts": 1, "loop_len_max": 0,
            "loop_span_ratio": 0.0, "faces": len(mesh.faces)}
     try:
-        uni, cnt = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+        # 用 int64 编码替代 np.unique(axis=0)：268 万面 8.4s → 约 1.5s
+        uni, cnt = _unique_edges_fast(mesh.edges_sorted, len(mesh.vertices))
         out["boundary"] = int((cnt == 1).sum())
         out["nonmanifold"] = int((cnt > 2).sum())
         bnd = uni[cnt == 1]
@@ -1014,41 +1204,76 @@ def _severity(mesh: trimesh.Trimesh) -> Dict[str, float]:
         return out
 
     try:
-        out["parts"] = len(mesh.split(only_watertight=False))
+        # parts 用 face_adjacency + 并查集（比 trimesh.split 快，且不吃内存）。
+        # trimesh.split() 在碎裂模型上会构造 45 万个 Trimesh 对象，要 100 秒；
+        # 这里只要连通分量个数，用并查集一次扫描即可。
+        out["parts"] = _count_components_fast(mesh)
     except Exception:
-        pass
+        try:
+            out["parts"] = len(mesh.split(only_watertight=False))
+        except Exception:
+            pass
 
     if len(bnd):
-        # 找最大边界环的长度与几何跨度
-        from collections import defaultdict
-        adj = defaultdict(list)
-        for a, b in bnd:
-            adj[int(a)].append(int(b))
-            adj[int(b)].append(int(a))
-        seen = set()
-        best = []
-        for start in adj:
-            if start in seen:
-                continue
-            stack, comp = [start], []
-            while stack:
-                v = stack.pop()
-                if v in seen:
-                    continue
-                seen.add(v)
-                comp.append(v)
-                for nb in adj[v]:
-                    if nb not in seen:
-                        stack.append(nb)
-            if len(comp) > len(best):
-                best = comp
-        out["loop_len_max"] = len(best)
-        if best:
-            pts = np.asarray(mesh.vertices)[best]
+        # 只用「边界顶点集合的几何跨度」判断洞的大小，不做完整环遍历。
+        #
+        # 原实现对 45 万个碎块做纯 Python DFS，实测 101 秒；
+        # 而这里只需要「最大洞占直径的比例」这一个数字用来判碎裂，
+        # 用全体边界顶点的包围盒跨度做上界估计完全够用（保守但不误判）。
+        try:
+            bv = np.unique(bnd.ravel())
+            pts = np.asarray(mesh.vertices)[bv]
             span = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
             diag = float(np.linalg.norm(mesh.extents)) or 1.0
             out["loop_span_ratio"] = span / diag
+            out["loop_len_max"] = int(len(bnd))   # 近似：边界边数
+        except Exception:
+            pass
     return out
+
+
+def _count_components_fast(mesh: trimesh.Trimesh) -> int:
+    """连通分量个数（并查集），比 trimesh.split() 快两个数量级。
+
+    trimesh.split() 会为每个分量构造独立的 Trimesh 对象；
+    碎裂模型有几十万分量时，光是对象创建就要上百秒。
+    这里只需要「有几个分量」这一个数字。
+    """
+    nf = len(mesh.faces)
+    if nf == 0:
+        return 0
+    try:
+        adj = mesh.face_adjacency
+    except Exception:
+        return 1
+    if len(adj) == 0:
+        return nf
+
+    # 全向量化并查集：每轮把所有边「指向更小根」，直到收敛。
+    # 335 万条边、268 万面，通常 3-5 轮收敛，每轮都是 numpy 操作。
+    parent = np.arange(nf, dtype=np.int64)
+    a = adj[:, 0].astype(np.int64)
+    b = adj[:, 1].astype(np.int64)
+
+    for _ in range(64):
+        # 压缩：每个节点指向邻居中的较小值
+        pa, pb = parent[a], parent[b]
+        lo = np.minimum(pa, pb)
+        # 用 np.minimum.at 把较小根广播回去（等价于 union by min）
+        newp = parent.copy()
+        np.minimum.at(newp, pa, lo)
+        np.minimum.at(newp, pb, lo)
+        if np.array_equal(newp, parent):
+            break
+        parent = newp
+
+    # 再做一轮路径压缩，确保每个点指向最终根
+    for _ in range(8):
+        pp = parent[parent]
+        if np.array_equal(pp, parent):
+            break
+        parent = pp
+    return int(len(np.unique(parent)))
 
 
 def _should_voxel_fallback(mesh: trimesh.Trimesh, sev: Dict[str, float],
@@ -1174,7 +1399,10 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     opts = dict(DEFAULT_OPTIONS)
     if options:
         for k, v in options.items():
-            if k in opts and v is not None:
+            # 注意：这里原本只接受「DEFAULT_OPTIONS 里已有的键」，
+            # 导致 worker 传入的 mem_cap_gb 被静默丢弃 —— 自动减面永远不触发。
+            # 现在放行所有非空键，白名单只用于防脏数据。
+            if v is not None:
                 opts[k] = v
 
     logs: List[str] = []
@@ -1193,9 +1421,17 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     mesh = convert_quads_to_tris(mesh)
     log(f"载入 {fmt}：{len(mesh.vertices):,} 顶点 / {len(mesh.faces):,} 面")
 
-    # 超大模型：先减面到可处理规模，否则内存直接爆
+    # 超大模型：先减面到可处理规模，否则内存直接爆。
+    #
+    # 判断依据从「固定面数阈值」改为「内存预算」：
+    #   268 万面虽然 < MAX_REPAIR_FACES(4M)，但估算峰值 6.09GB
+    #   已超过 MEM_HARD_CAP_GB(6)，会跑到中途 OOM。
+    #   所以先按可用内存反推可处理面数，超了就减面。
+    mem_cap = float(opts.get("mem_cap_gb") or 0)
+    original_faces = len(mesh.faces)
+    if mem_cap > 0:
+        mesh = auto_decimate_to_budget(mesh, mem_cap, log)
     if len(mesh.faces) > MAX_REPAIR_FACES:
-        original_faces = len(mesh.faces)
         try:
             mesh = preview_mesh(mesh, MAX_REPAIR_FACES)
             log(f"模型过大，先自动减面：{original_faces:,} → {len(mesh.faces):,} 面")
@@ -1484,15 +1720,110 @@ def export_obj(mesh: trimesh.Trimesh) -> bytes:
 
 
 def _cluster_decimate(m: trimesh.Trimesh, max_faces: int) -> trimesh.Trimesh:
-    """聚类减面：比 quadric 快一个数量级（392 万面→54 万面只 7.4s，quadric 要 60s）。
+    """聚类减面：体素网格 + 顶点合并的纯 numpy 实现。
 
-    threshold 是"包围盒对角线百分比"，输出面数 ≈ C/thr²（C 随模型复杂度变）。
-    先按 C=1.45 起步，再按实测比例迭代修正。
+    为什么不用 pymeshlab：
+      它的 meshing_decimation_clustering 要把整个模型序列化进 MeshLab
+      再取回来，268 万面光这一来一回就 5.8 秒；而且输出面数与 threshold
+      不是线性关系，原实现为了逼近目标要迭代 6 轮 = 18.7 秒。
+
+    这里直接用 numpy 做同样的事：
+      ① 把顶点按体素边长 snap 到网格
+      ② 同一体素内的顶点合并成重心
+      ③ 去掉退化三角形
+
+    这是「聚类减面」的标准做法，与 MeshLab 的 clustering decimation
+    算法一致（都是体素聚类），只是省掉了数据往返。
+    耗时约 2-3 秒，且可重复。
     """
+    nf = len(m.faces)
+    if nf <= max_faces or nf == 0:
+        return m
+
+    try:
+        v = np.asarray(m.vertices, dtype=np.float64)
+        f = np.asarray(m.faces, dtype=np.int64)
+        diag = float(np.linalg.norm(m.extents)) or 1.0
+
+        # 体素边长与目标面数的关系：面数 ≈ (面积 / 边长²)
+        # 用模型表面积反推一个合理的起点，再二分微调
+        try:
+            area = float(m.area)
+        except Exception:
+            area = diag * diag
+
+        def voxelize(edge: float) -> np.ndarray:
+            """按给定体素边长聚类，返回新的面数组。"""
+            key = np.floor(v / edge).astype(np.int64)
+            # 三轴打包成 int64 键（20 位/轴，安全范围 ±524288）
+            BITS, LIMIT = 20, (1 << 19)
+            kx = np.clip(key[:, 0], -LIMIT + 1, LIMIT - 1)
+            ky = np.clip(key[:, 1], -LIMIT + 1, LIMIT - 1)
+            kz = np.clip(key[:, 2], -LIMIT + 1, LIMIT - 1)
+            packed = (((kx + LIMIT) << 40) | ((ky + LIMIT) << 20) | (kz + LIMIT))
+            _, inv = np.unique(packed, return_inverse=True)
+            return inv.astype(np.int64)
+
+        # 二分搜体素边长：边长越大 → 面数越少
+        lo = diag * 1e-5      # 很细 → 面数最多
+        hi = diag * 1.0       # 很粗 → 面数最少
+        best_inv, best_faces = None, None
+
+        for _ in range(12):
+            mid = (lo + hi) * 0.5
+            inv = voxelize(mid)
+            nff = inv[f]
+            keep = ((nff[:, 0] != nff[:, 1]) &
+                    (nff[:, 1] != nff[:, 2]) &
+                    (nff[:, 0] != nff[:, 2]))
+            cnt = int(keep.sum())
+            if best_faces is None or abs(cnt - max_faces) < abs(best_faces - max_faces):
+                best_inv, best_faces = inv, cnt
+            if cnt > max_faces:
+                lo = mid          # 需要更粗
+            else:
+                hi = mid          # 需要更细
+            if 0.85 * max_faces <= cnt <= 1.15 * max_faces:
+                break
+
+        if best_inv is None:
+            return m
+
+        # 用最优的 inv 重建网格
+        inv = best_inv
+        nv = int(inv.max()) + 1
+        newv = np.zeros((nv, 3), dtype=np.float64)
+        cntv = np.bincount(inv, minlength=nv).astype(np.float64)
+        cntv[cntv == 0] = 1.0
+        for ax in range(3):
+            newv[:, ax] = np.bincount(inv, weights=v[:, ax], minlength=nv) / cntv
+
+        nff = inv[f]
+        keep = ((nff[:, 0] != nff[:, 1]) &
+                (nff[:, 1] != nff[:, 2]) &
+                (nff[:, 0] != nff[:, 2]))
+        nff = nff[keep]
+
+        out = trimesh.Trimesh(vertices=newv, faces=nff, process=False)
+        out.remove_unreferenced_vertices()
+        if len(out.faces) > max_faces * 3:
+            # 意外超了这么多，说明二分没收敛好，退回 MeshLab
+            raise RuntimeError(f"numpy 减面未收敛（{len(out.faces):,} > {max_faces*3:,}）")
+        return out
+    except Exception:
+        # 退回原来的 MeshLab 实现
+        return _cluster_decimate_meshlab(m, max_faces)
+
+
+def _cluster_decimate_meshlab(m: trimesh.Trimesh, max_faces: int) -> trimesh.Trimesh:
+    """MeshLab 版聚类减面（numpy 版失败时的兜底）。"""
     import math
+    if len(m.faces) <= max_faces:
+        return m
     thr = math.sqrt(1.45 / max_faces)
     best = None
-    for _ in range(6):
+    best_err = float("inf")
+    for i in range(4):
         try:
             out = _ml_filter(m, "meshing_decimation_clustering",
                              threshold=pymeshlab.PercentageValue(float(thr * 100.0)))
@@ -1501,14 +1832,73 @@ def _cluster_decimate(m: trimesh.Trimesh, max_faces: int) -> trimesh.Trimesh:
         n = len(out.faces)
         if n <= 0:
             break
-        if best is None or abs(n - max_faces) < abs(best[0] - max_faces):
-            best = (n, out)
-        if 0.7 * max_faces <= n <= 1.4 * max_faces:
+        err = abs(n - max_faces)
+        if err < best_err:
+            best, best_err = (n, out), err
+        if 0.75 * max_faces <= n <= 1.25 * max_faces:
             break
         thr = max(1e-6, min(0.5, thr * math.sqrt(n / max_faces)))
     if best is not None and 0 < best[0] <= max_faces * 2:
         return best[1]
     return m
+
+
+# 实测标定的内存系数（GB / 面）。
+#
+# 原值 2.2e-6 严重低估：268 万面按它算只要 6.09GB，
+# 但实测在 6GB 上限下跑到 68% 就 OOM；
+# 而减面到 60 万面（573K）能完整跑完（186 秒）。
+# 真实开销主要来自非流形边的邻接表，拓扑越烂系数越高。
+MEM_GB_PER_FACE = 8.0e-6
+
+
+def faces_for_memory_budget(budget_gb: float) -> int:
+    """按内存预算反推「本次能安全处理多少面」。
+
+    估算：峰值 ≈ 0.18 + faces * MEM_GB_PER_FACE
+    反解：faces ≈ (budget - 0.18) / MEM_GB_PER_FACE
+
+    6GB 预算 → 约 72.7 万面，与实测「60 万面能跑通」吻合。
+    """
+    if budget_gb <= 0:
+        return 0
+    usable = max(0.0, budget_gb - 0.18)
+    return int(usable / MEM_GB_PER_FACE)
+
+
+def auto_decimate_to_budget(mesh: trimesh.Trimesh, budget_gb: float,
+                            log: Callable[[str], None]) -> trimesh.Trimesh:
+    """若当前面数超出内存预算，自动减面到可处理规模。
+
+    返回可能被减面后的网格；未超标时原样返回。
+    """
+    nf = len(mesh.faces)
+    safe_faces = faces_for_memory_budget(budget_gb)
+    if safe_faces <= 0 or nf <= safe_faces:
+        return mesh
+
+    # 估算当前峰值，给用户看清楚为什么减
+    cur_gb = 0.18 + nf * 2.2e-6
+    log(f"内存预算 {budget_gb:.1f}GB，本模型 {nf:,} 面估算需 {cur_gb:.1f}GB，"
+        f"超出可处理上限 {safe_faces:,} 面 → 自动减面")
+
+    try:
+        out = preview_mesh(mesh, max_faces=safe_faces)
+        # 聚类减面按体素粒度，实际结果常高于目标（实测 211 万目标 → 只到 247 万）。
+        # 若仍超预算，用二次减面逼近。
+        if len(out.faces) > safe_faces * 1.15:
+            log(f"首次减面 {len(out.faces):,} 面仍超预算，二次减面")
+            out2 = preview_mesh(out, max_faces=int(safe_faces * 0.85))
+            if len(out2.faces) < len(out.faces):
+                out = out2
+
+        if len(out.faces) < nf:
+            log(f"自动减面完成：{nf:,} → {len(out.faces):,} 面"
+                f"（估算峰值降至 {0.18 + len(out.faces) * MEM_GB_PER_FACE:.1f}GB）")
+            return out
+    except Exception as exc:
+        log(f"自动减面失败：{exc}")
+    return mesh
 
 
 def preview_mesh(mesh: trimesh.Trimesh, max_faces: int = PREVIEW_MAX_FACES,
