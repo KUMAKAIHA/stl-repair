@@ -46,7 +46,12 @@ MAX_REPAIR_FACES = 4_000_000   # 单次修复的处理上限；超过会先自�
 # 而屏幕上看清形状、孔洞、翻面，30 万面已经绰绰有余。
 # 降到 32 万面：传输量从 84MB 降到 23MB，画质几乎无差别。
 # （gzip 后约 8MB，见 app.py 的 GZipMiddleware）
+# 首屏预览面数上限（快速显示用）
 PREVIEW_MAX_FACES = 320_000
+
+# 全精度预览上限：超过这个数才减面。
+# 268 万面的模型能完整显示；330 万面以上才降采样。
+PREVIEW_FULL_FACES = 3_200_000
 # 超过这个边数的孔洞不走「扇形封口」（会产生针状畸形面），
 # 改由 MeshLab 沿边界做三角化。
 # 连通分量小于这个面数时，跳过 BFS 定向，直接按体积符号处理。
@@ -2212,7 +2217,7 @@ def preview_stl(mesh: trimesh.Trimesh, max_faces: int = PREVIEW_MAX_FACES) -> by
 BIN_MAGIC = b"MGR1"
 
 
-def geometry_binary(mesh: trimesh.Trimesh, max_faces: int = PREVIEW_MAX_FACES,
+def geometry_binary(mesh: trimesh.Trimesh, max_faces: int = PREVIEW_FULL_FACES,
                     allow_decimate: bool = True) -> bytes:
     """紧凑二进制几何：magic(4) nFaces(u32) nLines(u32) 后接 float32 坐标。
     比 JSON 快一个数量级，前端零解析成本（直接建 BufferAttribute）。

@@ -756,8 +756,16 @@ async function finishServerUpload(meta) {
   $('#fileMeta').textContent = `${fmtBytes(meta.size)} · ${meta.format} · ${meta.before.faces.toLocaleString()} 面${shallow}`;
 
   setProgress(75, '加载预览…');
+  /*
+   * 两级预览加载：
+   *   ① lod=low  32 万面，先秒显（弱网/大模型也能马上看到形状）
+   *   ② lod=full 全精度，后台补齐（268 万面模型也能看到细节）
+   *
+   * 原来固定 32 万面，268 万面模型只显示 12% 的面，细节全丢。
+   * 现在先给快速预览，再无缝替换成全精度。
+   */
   try {
-    const res = await fetch(`/api/geometry/${meta.id}?which=before`);
+    const res = await fetch(`/api/geometry/${meta.id}?which=before&lod=low`);
     if (!res.ok) throw new Error('geometry ' + res.status);
     const buf = await res.arrayBuffer();
     const { pos } = decodeGeometry(buf);
@@ -767,12 +775,37 @@ async function finishServerUpload(meta) {
     state.basePositions = pos;      // 供本地烘焙
     showTriangles(pos, bnd, 'before');
     if (nf < state.beforeDiag.faces) {
-      $('#fileMeta').textContent += ` · 预览 ${nf.toLocaleString()} 面`;
+      $('#fileMeta').textContent += ` · 预览 ${nf.toLocaleString()} 面（加载中）`;
     }
   } catch (e) {
-    console.warn('preview failed', e);
+    console.warn('preview(low) failed', e);
   }
   hideProgress();
+
+  // ② 后台补齐全精度预览
+  (async () => {
+    try {
+      const r2 = await fetch(`/api/geometry/${meta.id}?which=before&lod=full`);
+      if (!r2.ok) return;
+      const b2 = await r2.arrayBuffer();
+      const p2 = decodeGeometry(b2);
+      const nf2 = p2.pos.length / 9;
+      // 面数没变就不重绘（小模型 low 已经是全量）
+      if (!(nf2 > state.before.nFaces * 1.05)) return;
+      const bnd2 = decodeBoundary(b2);
+      state.before = { pos: p2.pos, nFaces: nf2, boundaryPos: bnd2 };
+      state.basePositions = p2.pos;
+      showTriangles(p2.pos, bnd2, 'before');
+      // 更新面数提示
+      const fm = $('#fileMeta');
+      if (fm) {
+        fm.textContent = fm.textContent.replace(
+          / · 预览 [\d,]+ 面（加载中）/, ` · 预览 ${nf2.toLocaleString()} 面`);
+      }
+    } catch (e) {
+      console.warn('preview(full) failed', e);
+    }
+  })();
   $('#workspace').scrollIntoView({ behavior: 'smooth', block: 'start' });
   return true;
 }
@@ -897,16 +930,39 @@ async function runServerRepair() {
     btn.textContent = '完成';
     setProgress(94, '修复完成 · 正在生成预览（大模型需 20 秒左右）…');
 
-    const res2 = await fetch(`/api/geometry/${state.jobId}?which=after`);
+    const res2 = await fetch(`/api/geometry/${state.jobId}?which=after&lod=low`);
+    let afterLowFaces = 0;
     if (res2.ok) {
       const buf = await res2.arrayBuffer();
       const { pos } = decodeGeometry(buf);
       const bnd2 = decodeBoundary(buf);
-      state.after = { pos, nFaces: pos.length / 9, boundaryPos: bnd2 };
+      afterLowFaces = pos.length / 9;
+      state.after = { pos, nFaces: afterLowFaces, boundaryPos: bnd2 };
       state.basePositions = pos;    // 供本地烘焙
       setActiveView('after');
       showTriangles(pos, bnd2, 'after');
     }
+
+    // 后台补齐全精度（同理：低精度先给用户看，细节随后补齐）
+    (async () => {
+      try {
+        const r2 = await fetch(`/api/geometry/${state.jobId}?which=after&lod=full`);
+        if (!r2.ok) return;
+        const b2 = await r2.arrayBuffer();
+        const p2 = decodeGeometry(b2);
+        const nf2 = p2.pos.length / 9;
+        if (!(nf2 > afterLowFaces * 1.05)) return;   // 面数没变，不必重绘
+        const bnd2 = decodeBoundary(b2);
+        state.after = { pos: p2.pos, nFaces: nf2, boundaryPos: bnd2 };
+        state.basePositions = p2.pos;
+        if (state.mode === 'server') {
+          setActiveView('after');
+          showTriangles(p2.pos, bnd2, 'after');
+        }
+      } catch (e) {
+        console.warn('after preview(full) failed', e);
+      }
+    })();
 
     // 日志单独取（status 响应可能不带）
     try {

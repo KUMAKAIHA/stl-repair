@@ -792,30 +792,35 @@ def _options_key(options: dict | None) -> str:
 
 
 def _cached_geometry(job_id: str, which: str, path: Path,
-                     options: dict | None = None) -> bytes:
+                     options: dict | None = None,
+                     lod: str = "full") -> bytes:
     """几何数据缓存到磁盘，之后直接秒回。
 
-    大模型首次约 50-100 秒（解析 + 减面）；解析结果另存 npz，
-    避免重复解析 662MB 的 OBJ。
+    lod="low"  → 32 万面，首屏秒显（带宽小）
+    lod="full" → 最多 320 万面，补齐细节
 
-    缓存文件名带 GEO_CACHE_VERSION，预览参数一变旧缓存自动作废。
+    两级缓存分别命名，互不覆盖。
     """
-    # 键包含：打包版本 + 算法版本 + 参数指纹
-    # after 的结果取决于修复算法与参数，before 与它们无关（用 def 固定）
+    # 键包含：打包版本 + 算法版本 + 参数指纹 + LOD 级别
     tag = (which if which == "before"
            else f"{which}_{REPAIR_ALGO_VERSION}_{_options_key(options)}")
-    cache = job_dir(job_id) / f"geometry_{tag}_{GEO_CACHE_VERSION}.bin"
+    lod_tag = "low" if lod == "low" else "full"
+    cache = job_dir(job_id) / f"geometry_{tag}_{lod_tag}_{GEO_CACHE_VERSION}.bin"
     if cache.exists():
         cs, ps = cache.stat(), path.stat()
         # mtime 精度可能只有秒级，同一秒内重写会误判 → 用 >= 且要求缓存非空
         if cs.st_mtime >= ps.st_mtime and cs.st_size > 0:
             return cache.read_bytes()
+
     mesh = _cached_mesh(job_id, which, path)
-    blob = mr.geometry_binary(mesh)
+    max_faces = (mr.PREVIEW_MAX_FACES if lod_tag == "low"
+                 else mr.PREVIEW_FULL_FACES)
+    blob = mr.geometry_binary(mesh, max_faces=max_faces)
     try:
         cache.write_bytes(blob)
     except Exception:
         pass
+    del mesh
     return blob
 
 
@@ -840,7 +845,8 @@ def _cached_mesh(job_id: str, which: str, path: Path) -> "mr.trimesh.Trimesh":
 
 
 @app.get("/api/geometry/{job_id}")
-def geometry(job_id: str, which: str = "before", fmt: str = "bin"):
+def geometry(job_id: str, which: str = "before", fmt: str = "bin",
+             lod: str = "full"):
     """返回可直接渲染的几何。fmt=bin（默认，紧凑二进制）/ json（兼容）"""
     meta = read_meta(job_id)
     which = "after" if which == "after" else "before"
@@ -858,7 +864,7 @@ def geometry(job_id: str, which: str = "before", fmt: str = "bin"):
         data["defects"] = mr.defects(mr.stats(mesh, deep=False))
         return JSONResponse(data)
     try:
-        blob = _cached_geometry(job_id, which, path, meta.get("options"))
+        blob = _cached_geometry(job_id, which, path, meta.get("options"), lod=lod)
     except mr.RepairError as exc:
         raise HTTPException(400, str(exc))
     return Response(blob, media_type="application/octet-stream",
