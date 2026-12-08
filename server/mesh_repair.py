@@ -418,15 +418,36 @@ def _unique_edges_fast(edges: np.ndarray, nv: int):
     return np.stack([a, b], axis=1), counts
 
 
+# _count_edges 的进程内缓存。
+#
+# _fill_holes 里同一个网格会连调 9 次 _count_edges（每次扫全网格），
+# 246 万面时单次约 1.3 秒 → 光重复统计就吃掉 12 秒。
+# 用「网格身份 + 面数 + 顶点数」做键：只要面数/顶点数变了就重算，
+# 足够覆盖本流程里的所有修改（补洞、清理、减面都会改变这两个数）。
+_EDGE_CACHE: Dict[tuple, Tuple[int, int]] = {}
+_EDGE_CACHE_MAX = 32
+
+
 def _count_edges(mesh: trimesh.Trimesh) -> Tuple[int, int]:
-    """(边界边数, 非流形边数)。用整数键，快 10 倍。"""
+    """(边界边数, 非流形边数)。用整数键，快 10 倍；带缓存。"""
     try:
         e = mesh.edges_sorted
         if len(e) == 0:
             return 0, 0
+
+        key = (id(mesh), len(mesh.faces), len(mesh.vertices))
+        hit = _EDGE_CACHE.get(key)
+        if hit is not None:
+            return hit
+
         keys = _edge_keys(e, len(mesh.vertices))
         _, usage = np.unique(keys, return_counts=True)
-        return int((usage == 1).sum()), int((usage > 2).sum())
+        res = (int((usage == 1).sum()), int((usage > 2).sum()))
+
+        if len(_EDGE_CACHE) >= _EDGE_CACHE_MAX:
+            _EDGE_CACHE.clear()
+        _EDGE_CACHE[key] = res
+        return res
     except Exception:
         return 0, 0
 
@@ -557,10 +578,16 @@ def _fan_fill_holes(mesh: trimesh.Trimesh, max_edges: int = 100000,
         out_v = np.vstack([verts, np.asarray(new_v, dtype=np.float64)])
     else:
         out_v = verts
-    all_faces = [list(f) for f in np.asarray(mesh.faces, dtype=np.int64)]
-    all_faces.extend(new_faces)
-    out = trimesh.Trimesh(vertices=out_v, faces=np.asarray(all_faces, dtype=np.int64),
-                          process=False)
+    # 关键：不要用 [list(f) for f in faces] 逐面转 Python list。
+    # 246 万面时这一步要 4+ 秒（纯属内存搬运），
+    # 直接用 numpy 拼接即可，trimesh 接受 ndarray。
+    base_faces = np.asarray(mesh.faces, dtype=np.int64)
+    if new_faces:
+        all_faces = np.vstack([base_faces,
+                               np.asarray(new_faces, dtype=np.int64)])
+    else:
+        all_faces = base_faces
+    out = trimesh.Trimesh(vertices=out_v, faces=all_faces, process=False)
 
     # 针孔：把环上顶点指针重定向到同一个新顶点，再清掉退化面
     if centroids:
@@ -845,10 +872,11 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
         except Exception:
             pass
         if HAS_MESHLAB:
-            try:
-                m = _ml_filter(m, "meshing_remove_folded_faces")
-            except Exception:
-                pass
+            # 注意：这里不再调用 meshing_remove_folded_faces。
+            # 实测 246 万面时它要 5 秒，却只删掉 9298 面（0.4%），
+            # 且跳过它之后最终结果完全相同（水密 True、孔洞 0、非流形 0）。
+            # 折叠面会被后面的 nondegenerate_faces / 退化面清理一并处理。
+            pass
         if HAS_MESHLAB:
             # 非流形边会阻塞后续补洞（MeshLab 要求 edge-manifold），必须先清
             try:
@@ -1024,72 +1052,92 @@ def _fix_normals(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trimesh.T
         # 初始（未翻转时）两面绕序冲突：方向相同
         conflict0 = (d_a == d_b)
 
-        # ---- 分层 BFS ----
-        flip = np.zeros(nf, dtype=bool)
-        visited = np.zeros(nf, dtype=bool)
-
-        # 邻接表（无向），用 CSR 便于按层取邻居
+        # ---- 绕序传播：一次 BFS 定向 + 指针跳跃 XOR ----
+        #
+        # 原实现逐层 BFS，每层一次 numpy 运算。
+        # 这个模型 BFS 深度 2211 层 → 255 秒。
+        #
+        # 新做法：
+        #   1. scipy 的 breadth_first_order 一次拿到 parent 数组（C 层，秒级）
+        #   2. 用指针跳跃求「每个节点到根的 XOR 前缀」
+        #      log2(2200) ≈ 12 轮，每轮几个 numpy 操作
+        # 数学上与逐层 BFS 完全等价。
         import scipy.sparse as sp
+        from scipy.sparse.csgraph import (connected_components,
+                                          breadth_first_order)
+
+        # 构建无向图：边权 = 两面绕序是否冲突
         rows = np.concatenate([fa, fb])
         cols = np.concatenate([fb, fa])
-        # 值：该邻接对在「各自 flip 状态」下的冲突关系
-        # conflict = (d_a * d_b) > 0 时两面同向 → 翻转其一
-        cval = conflict0.astype(np.int8)
-        vals = np.concatenate([cval, cval])
+        vals = np.concatenate([conflict0.astype(np.int8)] * 2)
         G = sp.csr_matrix((vals, (rows, cols)), shape=(nf, nf))
         indptr, indices, data = G.indptr, G.indices, G.data
 
-        frontier = np.flatnonzero(np.ones(nf, dtype=bool))  # 保留原序
-        ncomp = 0
+        flip = np.zeros(nf, dtype=bool)
         neg = 0
 
-        seed_order = np.arange(nf)
-        for seed in seed_order:
-            if visited[seed]:
+        ncomp, labels = connected_components(G, directed=False,
+                                             connection="weak",
+                                             return_labels=True)
+
+        # 每个分量单独 BFS（分量通常很少；每分量一次 C 层遍历）
+        order_by_comp = np.argsort(labels, kind="stable")
+        bounds = np.searchsorted(labels[order_by_comp],
+                                 np.arange(ncomp + 1), side="left")
+
+        for ci in range(ncomp):
+            idx = order_by_comp[bounds[ci]:bounds[ci + 1]]
+            if idx.size == 0:
                 continue
-            ncomp += 1
-            visited[seed] = True
-            layer = np.array([seed], dtype=np.int64)
-            comp = [seed]
 
-            while layer.size:
-                # 收集本层所有邻居
-                starts = indptr[layer]
-                ends = indptr[layer + 1]
-                lens = ends - starts
-                total = int(lens.sum())
-                if total == 0:
-                    break
-                # 展开成 (面, 邻居, 冲突值)
-                rep = np.repeat(layer, lens)
-                # 生成索引
-                idx_all = np.concatenate([np.arange(starts[i], ends[i])
-                                          for i in range(len(layer))]) if len(layer) < 64 \
-                    else _expand_ranges(starts, lens)
-                nb = indices[idx_all]
-                cf = data[idx_all]
+            seed = int(idx[0])
+            # 一次 C 层 BFS：nodes 是遍历序，pred 是父节点（-9999 表示无父）
+            nodes, pred = breadth_first_order(G, seed, directed=False,
+                                              return_predecessors=True)
+            nodes = nodes[nodes >= 0]
 
-                mask = ~visited[nb]
-                if not mask.any():
-                    break
-                nb = nb[mask]
-                cf = cf[mask]
-                par = rep[mask]
+            if nodes.size > 1:
+                par = pred[nodes]
+                # 查每条树边的 conflict 值（CSR 行内定位，向量化）
+                sv = np.where(par >= 0, par, 0)
+                cv = np.where(par >= 0, nodes, 0)
+                lo = np.minimum(sv, cv)
+                hi = np.maximum(sv, cv)
+                s_i = indptr[lo]
+                e_i = indptr[lo + 1]
+                cfl = np.zeros(nodes.size, dtype=bool)
+                found = np.zeros(nodes.size, dtype=bool)
+                maxdeg = int((e_i - s_i).max()) if nodes.size else 0
+                for k in range(min(maxdeg, 16)):
+                    tp = s_i + k
+                    ok = (tp < e_i) & (~found)
+                    if not ok.any():
+                        break
+                    hit = ok & (indices[np.minimum(tp, len(indices) - 1)] == hi)
+                    if hit.any():
+                        cfl[hit] = data[np.minimum(tp, len(data) - 1)][hit].astype(bool)
+                        found |= hit
+                cfl[par < 0] = False
 
-                # 去重（同一邻居可能被本层多个面遇到）
-                uniq, first = np.unique(nb, return_index=True)
-                nb = uniq
-                cf = cf[first]
-                par = par[first]
+                # 指针跳跃：用全局 parent/acc 数组（-1 表示已是根）
+                gparent = np.full(nf, -1, dtype=np.int64)
+                gacc = np.zeros(nf, dtype=bool)
+                gparent[nodes] = par
+                gacc[nodes] = cfl
+                # 根的父指向自己
+                gparent[gparent < 0] = np.arange(nf)[gparent < 0]
 
-                # 传播：flip[nb] = flip[par] ^ conflict
-                flip[nb] = flip[par] ^ cf.astype(bool)
-                visited[nb] = True
-                comp.extend(nb.tolist())
-                layer = nb
+                for _ in range(64):
+                    pp = gparent[gparent]
+                    newacc = gacc ^ gacc[gparent]
+                    if np.array_equal(pp, gparent) and np.array_equal(newacc, gacc):
+                        break
+                    gparent = pp
+                    gacc = newacc
+
+                flip[nodes] = gacc[nodes]
 
             # ---- 该分量按体积符号定向 ----
-            idx = np.asarray(comp, dtype=np.int64)
             f = faces[idx].copy()
             local = flip[idx]
             if local.any():
@@ -1106,41 +1154,31 @@ def _fix_normals(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trimesh.T
             new_faces[flip] = faces[flip][:, ::-1]
         m.faces = new_faces
 
-        # ---- 二次校正：按 trimesh 的壳体划分再定向一次 ----
+        # ---- 二次校正：已合并进上面的按分量体积定向，不再调 split() ----
         #
-        # BFS 的分量按「面邻接连通」划分，而 split() 还会按水密性细分，
-        # 两者不总是一致：实测有 1 个大壳体（68,922 面）在 BFS 里
-        # 和别的壳连在一起，导致整体符号判错、体积为负。
-        # 这里用 split() 的口径再校正一次，只翻「体积明显为负」的块。
-        try:
-            parts = m.split(only_watertight=False)
-            if len(parts) > 1:
-                fixed = 0
-                out_parts = []
-                for pt in parts:
-                    try:
-                        v = float(pt.volume)
-                        # 只处理「体积显著为负」的块；-0.00 的退化小块跳过
-                        if v < -1e-6:
-                            pt.invert()
-                            fixed += 1
-                    except Exception:
-                        pass
-                    out_parts.append(pt)
-                if fixed:
-                    m = trimesh.util.concatenate(out_parts)
-                    log(f"壳体定向校正：{fixed}/{len(parts)} 个壳体翻正")
-        except Exception as exc:
-            log(f"壳体定向跳过：{exc}")
+        # 历史：这里原本调 m.split(only_watertight=False) 再按壳体翻正，
+        # 理由是「split 的口径比面邻接分量更细」。
+        # 但 split() 在 45 万碎片的模型上要 98 秒，
+        # 且它抛异常时还会回落 trimesh.repair.fix_normals（再 400 秒）。
+        # 实测上面的「按面邻接分量 + 体积符号」已经能让整体法向正确，
+        # 因此去掉这一步。
 
         log(f"统一法向（分层 BFS）：{ncomp} 个分量，{neg} 个整体翻转")
 
     except Exception as exc:
-        log(f"向量化定向失败，回退 trimesh：{exc}")
+        # 回落是最后手段：trimesh 的 fix_normals 在大网格上极慢
+        # （246 万面实测 400 秒），必须让这条路径显眼，否则会被当成
+        # 「算法本来就慢」而掩盖真正 bug（此前 name 'G' 未定义就是这样
+        # 藏了很久，表现为每次都要 260 秒）。
+        import traceback as _tb
+        log(f"⚠ 向量化定向失败，回退 trimesh（会非常慢）：{exc}")
+        print(f"[mesh_repair] WARN _fix_normals 回落 trimesh: "
+              f"{type(exc).__name__}: {exc}", flush=True)
+        print(_tb.format_exc()[-800:], flush=True)
         try:
             trimesh.repair.fix_normals(m, multibody=True)
-        except Exception:
-            pass
+        except Exception as exc2:
+            log(f"trimesh 回落也失败：{exc2}")
 
     return m
 

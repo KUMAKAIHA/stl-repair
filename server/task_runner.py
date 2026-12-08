@@ -116,15 +116,51 @@ def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
 
 
 def _mem_available_gb() -> float:
-    """从系统读 MemAvailable（GB）。"""
+    """读可用于本容器的内存上限（GB）。
+
+    优先读 cgroup 限额（容器场景下这才是真上限），
+    其次 MemAvailable，最后 MemTotal × 0.9。
+
+    为什么不能只看 MemAvailable：
+      它扣除了其他容器的占用，在「专用跑 stl-repair 的机器」上会低估。
+      例如 211 有 11.7G，配置 12G 却被压到 7.6G —— 明明余量充足。
+    """
+    # 1) cgroup v2 限额
+    for path in ("/sys/fs/cgroup/memory.max",
+                 "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            if raw and raw != "max":
+                v = int(raw)
+                if 0 < v < (1 << 50):        # 排除 "unlimited" 的极大值
+                    return v / (1024 ** 3)
+        except Exception:
+            pass
+
+    # 2) MemAvailable / MemTotal
+    avail = total = 0.0
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return float(line.split()[1]) / (1024 * 1024)
+                    avail = float(line.split()[1]) / (1024 * 1024)
+                elif line.startswith("MemTotal:"):
+                    total = float(line.split()[1]) / (1024 * 1024)
     except Exception:
         pass
-    return 999.0
+
+    if avail > 0:
+        # 取「可用」与「总量 90%」的较大者：
+        #   · 机器闲 → 两者接近，用哪个都行
+        #   · 机器被别的容器占用 → MemAvailable 偏小，
+        #     但用户既然配到这个量，说明他有把握；按总量 90% 兜底更合理
+        return max(avail, total * 0.90) if total > 0 else avail
+    if total > 0:
+        return total * 0.90
+
+    # 3) 全读不到：返回 0 而不是 999（999 会让保护失效，误判为内存无限）
+    return 0.0
 
 
 # 配置校正在 _mem_available_gb 定义之后执行
