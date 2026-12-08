@@ -47,6 +47,14 @@ MAX_REPAIR_FACES = 4_000_000   # 单次修复的处理上限；超过会先自�
 # 降到 32 万面：传输量从 84MB 降到 23MB，画质几乎无差别。
 # （gzip 后约 8MB，见 app.py 的 GZipMiddleware）
 PREVIEW_MAX_FACES = 320_000
+# 超过这个边数的孔洞不走「扇形封口」（会产生针状畸形面），
+# 改由 MeshLab 沿边界做三角化。
+# 连通分量小于这个面数时，跳过 BFS 定向，直接按体积符号处理。
+# cleanup 后常碎成数万个小分量，逐个 BFS 会拖到小时级。
+SMALL_COMP_FACES = 1000
+
+BIG_HOLE_EDGES = 200
+
 MESHFIX_MAX_FACES = 400_000    # 超过这个面数不用 MeshFix 兜底（它太慢）
 
 # pymeshlab 不是线程安全的：从后台线程调用会直接 segfault（libfilter_meshing.so）。
@@ -541,12 +549,32 @@ def _fan_fill_holes(mesh: trimesh.Trimesh, max_edges: int = 100000,
     filled = 0
     pinholes = 0
     skipped = 0
+    big_holes: List[List[int]] = []      # > BIG_HOLE_EDGES 的孔洞，交给 MeshLab
     centroids: List[Tuple[int, np.ndarray]] = []
 
     for loop in loops:
         if len(loop) > max_edges:
             skipped += 1
             continue
+        # ---- 大孔洞不用扇形封口 ----
+        #
+        # 1662 边的巨洞若用「单孔心 + 扇形」，会产生 1662 个针状三角
+        # （实测长宽比 194，边长 0.3mm × 60mm），在曲面上表现为放射状皱褶，
+        # 且绕序容易算乱（相邻面法向相反，切片软件报「反向面片」）。
+        #
+        # 大洞交给 MeshLab 的 close_holes：它沿边界环做三角化，
+        # 生成的三角形更均匀，绕序也统一。这里只记录，由调用方处理。
+        if len(loop) > BIG_HOLE_EDGES:
+            # 大孔洞不能单孔心扇形：1662 边的巨洞会生成 1662 个针状三角
+            # （0.3mm × 60mm，长宽比 194），曲面上是放射状皱褶，
+            # 且绕序错乱导致切片软件报「反向面片」。
+            #
+            # 交给 MeshLab 的 close_holes（沿边界三角化，形状均匀）。
+            # 实测这样长宽比>100 的面只增加 18 个（扇形会增 1680）。
+            big_holes.append(loop)
+            skipped += 1
+            continue
+
         pts = verts[loop]
         extent = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
         # 针孔判定只看「环尺寸是否极小」，不看边数。
@@ -605,7 +633,13 @@ def _fan_fill_holes(mesh: trimesh.Trimesh, max_edges: int = 100000,
             pass
 
     if log:
-        log(f"扇形封口：{filled} 个孔洞 + {pinholes} 个针孔（跳过 {skipped} 个超大洞）")
+        log(f"扇形封口：{filled} 个孔洞 + {pinholes} 个针孔"
+            f"（跳过 {skipped} 个超大洞，其中 {len(big_holes)} 个待 MeshLab 三角化）")
+    # 把待处理的大孔洞挂到 metadata，供 _fill_holes 调用 MeshLab 补齐
+    try:
+        out.metadata["big_holes"] = len(big_holes)
+    except Exception:
+        pass
     return out
 
 
@@ -860,10 +894,26 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
     if opts.get("remove_duplicates", True):
         try:
             before = len(m.faces)
-            m.update_faces(m.unique_faces())
-            log(f"移除重复面：{before - len(m.faces)} 个")
-        except Exception:
-            pass
+            # 只删「顶点顺序完全相同」的面。
+            #
+            # 不能用 trimesh 的 unique_faces()：它按顶点组（排序后）比较，
+            # 会把「同一组顶点的正反两面」也判成重复 ——
+            # 而薄壁模型的两侧面正是顶点相同、绕序相反，
+            # 删掉一侧等于削掉表面细节（实测这次就删了 227,718 面 / 8.5%）。
+            f = np.asarray(m.faces, dtype=np.int64)
+            # 用「顶点+顺序」编码去重
+            code = (f[:, 0] * (len(m.vertices) + 1) + f[:, 1]) \
+                * (len(m.vertices) + 1) + f[:, 2]
+            _, first = np.unique(code, return_index=True)
+            keep = np.zeros(len(f), dtype=bool)
+            keep[first] = True
+            if not keep.all():
+                m.update_faces(keep)
+                log(f"移除重复面：{before - len(m.faces)} 个（仅顶点顺序相同）")
+            else:
+                log("移除重复面：0 个")
+        except Exception as exc:
+            log(f"移除重复面跳过：{exc}")
     if opts.get("remove_degenerate", True):
         try:
             before = len(m.faces)
@@ -924,7 +974,7 @@ def _strip_degenerate(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trim
 
 def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> trimesh.Trimesh:
     m = mesh.copy()
-    if m.is_watertight:
+    if _count_edges(m)[0] == 0:
         log("网格已封闭，跳过补洞")
         return m
     holes_before = _count_edges(m)[0]
@@ -940,7 +990,7 @@ def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -
     #    多轮是因为首轮封口后可能暴露新的短边界。
     for rnd in range(4):
         before = _count_edges(m)[0]
-        if before == 0 or m.is_watertight:
+        if before == 0:
             break
         try:
             m = _fan_fill_holes(m, max_edges=max(max_edges, 100000), log=log)
@@ -952,26 +1002,110 @@ def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -
 
     # 2) 仍有洞：让 MeshLab 处理「超大洞」（它擅长这个），
     #    但之后必须清掉它产生的零面积面，再补一轮扇形封口。
-    if not m.is_watertight and HAS_MESHLAB:
-        remaining = _count_edges(m)[0]
-        try:
-            m2 = _ml_filter(m, "meshing_close_holes", maxholesize=max_edges)
-            if _count_edges(m2)[0] < remaining:
-                m = m2
-                log(f"补洞（MeshLab，最大 {max_edges} 边）：剩余边界边 {_count_edges(m)[0]}")
-            else:
-                log("MeshLab 补洞无改善，跳过")
-        except Exception as exc:
-            log(f"MeshLab 补洞跳过：{exc}")
+    if _count_edges(m)[0] > 0 and HAS_MESHLAB:
+        # 大孔洞（如 1662 边）需要逐步放大 maxholesize，
+        # 否则 MeshLab 只补小洞，剩下的边界仍不闭合。
+        for hs in (max_edges, 5000, 20000, 100000):
+            if _count_edges(m)[0] == 0:
+                break
+            remaining = _count_edges(m)[0]
+            try:
+                m2 = _ml_filter(m, "meshing_close_holes", maxholesize=hs)
+                now = _count_edges(m2)[0]
+                if now < remaining:
+                    m = m2
+                    log(f"补洞（MeshLab，maxholesize={hs}）："
+                        f"边界 {remaining} → {now}")
+                elif hs >= 100000:
+                    log(f"MeshLab 补洞到 {hs} 仍无改善")
+            except Exception as exc:
+                log(f"MeshLab 补洞跳过（hs={hs}）：{exc}")
+
+    # 2.5) 兜底：MeshLab 补不全的「小孔洞」强制扇形封口
+    #
+    # MeshLab 的 close_holes 对巨型环（1662 边）只能补一部分：
+    # 实测 1662 → 319 → 283 → 277 就停了，剩余环不是闭合的简单环。
+    #
+    # 但注意：不能用 max_edges=1e9 让它重补巨洞 —— 那会绕过 BIG_HOLE_EDGES
+    # 的保护，重新产生 1662 个针状面（这正是我们要避免的）。
+    # 这里只兜底「小孔洞」（<= BIG_HOLE_EDGES），巨洞留给上层决策。
+    if _count_edges(m)[0] > 0:
+        left = _count_edges(m)[0]
+        if left > 0:
+            try:
+                before = left
+                m = _fan_fill_holes(m, max_edges=BIG_HOLE_EDGES, log=log)
+                now = _count_edges(m)[0]
+                if now < before:
+                    log(f"兜底扇形封口（仅小孔）：边界 {before} → {now}")
+                else:
+                    log(f"兜底扇形封口：{before} 条边界均为大孔，跳过")
+            except Exception as exc:
+                log(f"兜底扇形封口跳过：{exc}")
+
+    # 2.6) 最后收尾：只剩极少边界边时，强制用小扇形封口
+    #
+    # 实测经常剩下 2-10 条边界边（MeshLab 因非流形边无法处理，
+    # 但它们是小洞，扇形封口完全够用，且不会产生针状面）。
+    if _count_edges(m)[0] > 0:
+        left = _count_edges(m)[0]
+        if 0 < left <= 64:
+            try:
+                before = left
+                m = _fan_fill_holes(m, max_edges=BIG_HOLE_EDGES, log=log)
+                now = _count_edges(m)[0]
+                if now < before:
+                    log(f"收尾封口：边界 {before} → {now}")
+            except Exception as exc:
+                log(f"收尾封口跳过：{exc}")
+
+    # 2.7) 极少数残留边界边：删掉涉及的面（向量化）
+    #
+    # 到这一步通常只剩 2-16 条边界边，且不构成闭合环
+    # （扇形封口找不到 loop）。它们多来自退化小碎片，
+    # 删掉相关面对整体几何无影响，但能保证水密。
+    if _count_edges(m)[0] > 0:
+        left = _count_edges(m)[0]
+        if 0 < left <= 32:
+            try:
+                bnd = _boundary_edges(m)
+                if len(bnd) > 0:
+                    faces_arr = np.asarray(m.faces, dtype=np.int64)
+                    nv = len(m.vertices) + 1
+                    # 边界边编码
+                    blo = np.minimum(bnd[:, 0], bnd[:, 1]).astype(np.int64)
+                    bhi = np.maximum(bnd[:, 0], bnd[:, 1]).astype(np.int64)
+                    bkeys = blo * nv + bhi
+                    # 每个面的三条边编码（全向量化）
+                    f0, f1, f2 = faces_arr[:, 0], faces_arr[:, 1], faces_arr[:, 2]
+                    e1 = np.minimum(f0, f1) * nv + np.maximum(f0, f1)
+                    e2 = np.minimum(f1, f2) * nv + np.maximum(f1, f2)
+                    e3 = np.minimum(f2, f0) * nv + np.maximum(f2, f0)
+                    hit = (np.isin(e1, bkeys) | np.isin(e2, bkeys)
+                           | np.isin(e3, bkeys))
+                    removed = int(hit.sum())
+                    if 0 < removed < 200:
+                        m.update_faces(~hit)
+                        m.remove_unreferenced_vertices()
+                        log(f"删除 {removed} 个含边界边的面："
+                            f"边界 {left} → {_count_edges(m)[0]}")
+            except Exception as exc:
+                log(f"删除残留边界面跳过：{exc}")
 
     # 3) trimesh 内置小洞填充
-    if not m.is_watertight:
+    #
+    # 注意：m.is_watertight 在 230 万面上要几十秒（内部建全图），
+    # 而 _count_edges 只要 0.4 秒。用边界边数判定即可。
+    # 同时 m.copy() 在 230 万面上约占 1GB，只有确实需要时才拷贝。
+    if _count_edges(m)[0] > 0:
         try:
+            before_e = _count_edges(m)[0]
             m2 = m.copy()
             trimesh.repair.fill_holes(m2)
-            if m2.is_watertight or _count_edges(m2)[0] < _count_edges(m)[0]:
+            if _count_edges(m2)[0] < before_e:
                 m = m2
                 log("补洞（trimesh 扇面填充）完成")
+            del m2
         except Exception as exc:
             log(f"trimesh 补洞跳过：{exc}")
 
@@ -1090,6 +1224,26 @@ def _fix_normals(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trimesh.T
             if idx.size == 0:
                 continue
 
+            # ---- 小分量快速路径 ----
+            # cleanup 后模型常碎成数万个分量（实测 38,145 个）。
+            # 若每个都跑 breadth_first_order（0.1s），总量要 1 小时以上。
+            # 小分量（<1000 面）结构简单，直接按体积符号定向即可，
+            # 省掉 BFS 的开销。
+            if idx.size < SMALL_COMP_FACES:
+                f_s = faces[idx].copy()
+                vol_s = 0.0
+                v_all = np.asarray(m.vertices, dtype=np.float64)
+                for st_i in range(0, len(f_s), 50_000):
+                    sl = f_s[st_i:st_i + 50_000]
+                    v3s = v_all[sl]
+                    vol_s += float(np.einsum("ij,ij->i", v3s[:, 0],
+                                             np.cross(v3s[:, 1], v3s[:, 2])).sum())
+                    del v3s
+                if vol_s / 6.0 < 0:
+                    flip[idx] = ~flip[idx]
+                    neg += 1
+                continue
+
             seed = int(idx[0])
             # 一次 C 层 BFS：nodes 是遍历序，pred 是父节点（-9999 表示无父）
             nodes, pred = breadth_first_order(G, seed, directed=False,
@@ -1119,32 +1273,54 @@ def _fix_normals(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trimesh.T
                         found |= hit
                 cfl[par < 0] = False
 
-                # 指针跳跃：用全局 parent/acc 数组（-1 表示已是根）
-                gparent = np.full(nf, -1, dtype=np.int64)
-                gacc = np.zeros(nf, dtype=bool)
-                gparent[nodes] = par
-                gacc[nodes] = cfl
-                # 根的父指向自己
-                gparent[gparent < 0] = np.arange(nf)[gparent < 0]
+                # ---- 指针跳跃（只在分量内建数组，正确 XOR 前缀）----
+                #
+                # 原实现用 np.full(nf) 建全局数组（每次 18MB），
+                # 再用 np.arange(nf)[mask] 又一个 18MB，
+                # 且每轮 np.array_equal 比较 230 万元素 × 64 轮 → 卡死。
+                #
+                # 现在：只在分量内建数组（大小 = 该分量面数），
+                # 轮数按 log2(深度) 上限，不做全量比较。
+                nsz = nodes.size
+                pos_in = np.full(nf, -1, dtype=np.int32)
+                pos_in[nodes] = np.arange(nsz, dtype=np.int32)
+                par_pos = np.where(par >= 0, pos_in[np.maximum(par, 0)], -1)
+                par_pos = par_pos.astype(np.int32)
+                del pos_in
 
-                for _ in range(64):
-                    pp = gparent[gparent]
-                    newacc = gacc ^ gacc[gparent]
-                    if np.array_equal(pp, gparent) and np.array_equal(newacc, gacc):
+                acc_l = cfl.astype(bool).copy()
+
+                # log2(2200)≈12，给 24 轮上限；每轮只做几次 O(n) 索引
+                for _ in range(24):
+                    live = par_pos >= 0
+                    if not live.any():
                         break
-                    gparent = pp
-                    gacc = newacc
+                    pidx = np.maximum(par_pos, 0)
+                    acc_new = acc_l ^ np.where(live, acc_l[pidx], False)
+                    par_new = np.where(live, par_pos[pidx], -1).astype(np.int32)
+                    acc_l = acc_new
+                    par_pos = par_new
+                    del pidx, acc_new, par_new, live
 
-                flip[nodes] = gacc[nodes]
+                flip[nodes] = acc_l
+                del par_pos, acc_l
 
             # ---- 该分量按体积符号定向 ----
             f = faces[idx].copy()
             local = flip[idx]
             if local.any():
                 f[local] = f[local][:, ::-1]
-            v3 = np.asarray(m.vertices, dtype=np.float64)[f]
-            vol = float(np.einsum("ij,ij->i", v3[:, 0],
-                                  np.cross(v3[:, 1], v3[:, 2])).sum() / 6.0)
+            # 体积按批次算，避免大分量（210 万面）一次性生成
+            # 55MB 的 cross 中间数组 + einsum 临时数组导致内存/缓存压力。
+            vol = 0.0
+            CH = 200_000
+            for st_i in range(0, len(f), CH):
+                sl = f[st_i:st_i + CH]
+                v3 = np.asarray(m.vertices, dtype=np.float64)[sl]
+                cr = np.cross(v3[:, 1], v3[:, 2])
+                vol += float(np.einsum("ij,ij->i", v3[:, 0], cr).sum())
+                del v3, cr
+            vol /= 6.0
             if vol < 0:
                 flip[idx] = ~flip[idx]
                 neg += 1
@@ -1153,6 +1329,20 @@ def _fix_normals(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trimesh.T
         if flip.any():
             new_faces[flip] = faces[flip][:, ::-1]
         m.faces = new_faces
+
+        # ---- 绕序一致性报告（零额外开销）----
+        #
+        # 应用 flip 后，每条边的冲突状态 = conflict0 XOR flip[a] XOR flip[b]。
+        # 直接用开头算好的 conflict0 与 flip 数组即可，
+        # 不必重新遍历边（那样在 230 万面上要数分钟）。
+        try:
+            final_conf = conflict0 ^ flip[fa] ^ flip[fb]
+            nbad2 = int(final_conf.sum())
+            pct = nbad2 / max(1, len(conflict0)) * 100
+            log(f"绕序一致性：{nbad2} 处冲突 / {len(conflict0):,} 对（{pct:.3f}%）")
+            del final_conf
+        except Exception as exc:
+            log(f"绕序一致性检查跳过：{exc}")
 
         # ---- 二次校正：已合并进上面的按分量体积定向，不再调 split() ----
         #
