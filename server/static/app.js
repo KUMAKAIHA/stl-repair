@@ -21,6 +21,7 @@ const state = {
   before: null,           // { pos, nFaces }
   after: null,
   showAfter: false,
+  afterPending: false,    // 修复后全精度预览是否仍在后台加载
   wireframe: false,
   worker: null,
   jobId: null,
@@ -439,7 +440,7 @@ function onWorkerMessage(e) {
     } else {
       state.after = { pos: m.pos, nFaces: m.nFaces };
       setActiveView('after');
-      showTriangles(m.pos, null, 'after');
+      showTriangles(m.pos, null, 'after', true);   // 保留观察角度
       state.busy = false;
       $('#btnRepair').disabled = false;
       $('#btnRepair').textContent = '开始修复';
@@ -449,7 +450,7 @@ function onWorkerMessage(e) {
     renderResult(m.diag, m.logs, m.advice);
     state.after = { pos: m.preview.pos, nFaces: m.preview.nFaces };
     setActiveView('after');                    // 按钮跟着切，别停在「修复前」
-    showTriangles(m.preview.pos, null, 'after');
+    showTriangles(m.preview.pos, null, 'after', true);   // 保留观察角度
 
     // 下载按钮统一走 exportWithTransform：带变换参数时按变换导出
     const stl = new Blob([m.stl], { type: 'model/stl' });
@@ -939,11 +940,20 @@ async function runServerRepair() {
       afterLowFaces = pos.length / 9;
       state.after = { pos, nFaces: afterLowFaces, boundaryPos: bnd2 };
       state.basePositions = pos;    // 供本地烘焙
+      /*
+       * 修复完成后自动切到「修复后」。
+       *
+       * keepCamera=true 很重要：这里如果把相机重置，用户刚在
+       * 「修复前」调好的观察角度会被打回初始机位。
+       * 修复前后是同一个模型的两种状态，视角应当保持一致，
+       * 才能直接对比差异。
+       */
       setActiveView('after');
-      showTriangles(pos, bnd2, 'after');
+      showTriangles(pos, bnd2, 'after', true);
     }
 
     // 后台补齐全精度（同理：低精度先给用户看，细节随后补齐）
+    state.afterPending = true;
     (async () => {
       try {
         const r2 = await fetch(`/api/geometry/${state.jobId}?which=after&lod=full`);
@@ -955,12 +965,14 @@ async function runServerRepair() {
         const bnd2 = decodeBoundary(b2);
         state.after = { pos: p2.pos, nFaces: nf2, boundaryPos: bnd2 };
         state.basePositions = p2.pos;
-        if (state.mode === 'server') {
-          setActiveView('after');
-          showTriangles(p2.pos, bnd2, 'after');
+        // 只在用户当前正看着「修复后」时才重绘，否则会打断他看「修复前」
+        if (state.mode === 'server' && state.showAfter) {
+          showTriangles(p2.pos, bnd2, 'after', true);
         }
       } catch (e) {
         console.warn('after preview(full) failed', e);
+      } finally {
+        state.afterPending = false;
       }
     })();
 
@@ -1468,11 +1480,36 @@ function setActiveView(v) {
 
 /** 切到指定视图。命中缓存时只换 group 子节点，不会重建几何。 */
 function switchView(v) {
-  if (v === 'after' && !state.after) { alert('请先执行修复'); return; }
+  /*
+   * 注意：这里不要因为 state.after 还没加载就拒绝切换。
+   *
+   * 修复刚完成时，after 预览是异步加载的：先 lod=low 秒显，
+   * 再 lod=full 后台补齐。用户如果在这个空窗期点「修复后」，
+   * 原来会直接 alert「请先执行修复」——看起来像 bug，
+   * 其实只是数据还没到。
+   *
+   * 现在的处理：
+   *   · 已有 after 数据 → 正常切换
+   *   · 还没有，但正在修复/加载 → 提示等待，不弹「请先修复」
+   *   · 确实没修复过 → 才提示
+   */
+  if (v === 'after' && !state.after) {
+    if (state.busy || state.afterPending) {
+      setProgress(95, '修复后预览还在加载，请稍候…');
+      setTimeout(() => { setProgress(100, '完成'); hideProgress(); }, 1200);
+      return;
+    }
+    alert('请先执行修复');
+    return;
+  }
   const target = v === 'after' ? state.after : state.before;
   if (!target) return;
   setActiveView(v);
-  showTriangles(target.pos, target.boundaryPos, v);
+  /*
+   * keepCamera=true：切换「修复前/修复后」只是换几何，
+   * 不应该把相机拉回初始机位 —— 用户调整好的观察角度要保留。
+   */
+  showTriangles(target.pos, target.boundaryPos, v, true);
 }
 
 $$('.seg button').forEach(btn => btn.addEventListener('click', () => switchView(btn.dataset.view)));

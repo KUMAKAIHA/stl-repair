@@ -889,6 +889,175 @@ DEFAULT_OPTIONS = {
 }
 
 
+def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
+                             log: Callable[[str], None],
+                             rounds: int = 3) -> trimesh.Trimesh:
+    """删除多余面，保证没有一条边被 >2 个面共享。
+
+    MeshLab 的 meshing_repair_non_manifold_edges 在复杂模型上会残留几条
+    （实测用户模型剩 7 条，每条 4 个面）。Bambu Studio 会因为这类重叠面
+    同时报「非流形边」和「反向面片」——两者是同一批重叠面引起的。
+
+    做法：统计每条边被几个面共享，>2 时只保留前 2 个面。
+    用排序分组而非 return_inverse（670 万条边时后者极慢）。
+
+    实测 220 万面约 4 秒。
+    """
+    m = mesh
+
+    # ---- 先删「顶点集合相同」的重复面 ----
+    #
+    # 两个面若三个顶点完全相同（哪怕绕序相反），它们围成的体积为 0，
+    # 是真正的退化重复面（例如 STL 导出错误产生的反向重复）。
+    # 这类面会让切片软件同时报「非流形边」和「反向面片」。
+    #
+    # 注意：薄壁两侧的两个面顶点是「不同」的（各有一份顶点），
+    # 所以不会被这里误删——这正是不能用 trimesh.unique_faces() 的原因。
+    try:
+        faces0 = np.asarray(m.faces, dtype=np.int64)
+        if len(faces0):
+            nv0 = int(m.vertices.shape[0])
+            srt = np.sort(faces0, axis=1)
+            code = (srt[:, 0] * (nv0 + 1) + srt[:, 1]) * (nv0 + 1) + srt[:, 2]
+            order0 = np.argsort(code, kind="stable")
+            cs = code[order0]
+            b0 = np.empty(len(cs), dtype=bool)
+            b0[0] = True
+            b0[1:] = cs[1:] != cs[:-1]
+            st0 = np.flatnonzero(b0)
+            ln0 = np.diff(np.append(st0, len(cs)))
+            if (ln0 > 1).any():
+                # 每组同顶点集的面只保留一个，且要留「绕序与其他面一致」的那个。
+                #
+                # 不能简单保留第一个：立方体 + 反序重复面 (0,1,2) 时
+                # （正确面是 0,2,1），若留下反序面，结果 winding=False，
+                # 切片软件就报「反向面片」。
+                #
+                # 判据（只算局部，不扫全网格）：
+                #   面的每条边若与「该边上别的面」方向相反 → 一致 +1，
+                #   方向相同 → 冲突 -1。取总分最高的保留。
+                keep0 = np.ones(len(faces0), dtype=bool)
+
+                # 预建「边 -> 该边上的 (面, 方向)」
+                b0_ = faces0[:, 0]
+                b1_ = faces0[:, 1]
+                b2_ = faces0[:, 2]
+                lo_all = np.concatenate([np.minimum(b0_, b1_),
+                                         np.minimum(b1_, b2_),
+                                         np.minimum(b2_, b0_)])
+                hi_all = np.concatenate([np.maximum(b0_, b1_),
+                                         np.maximum(b1_, b2_),
+                                         np.maximum(b2_, b0_)])
+                dir_all = np.concatenate([
+                    np.where(b0_ < b1_, 1, -1),
+                    np.where(b1_ < b2_, 1, -1),
+                    np.where(b2_ < b0_, 1, -1),
+                ]).astype(np.int8)
+                fo_all = np.repeat(np.arange(len(faces0)), 3)
+                k_all = lo_all * (nv0 + 1) + hi_all
+                ord_a = np.argsort(k_all, kind="stable")
+                ks_a = k_all[ord_a]
+                d_a = dir_all[ord_a]
+                f_a = fo_all[ord_a]
+                bb = np.empty(len(ks_a), dtype=bool)
+                bb[0] = True
+                bb[1:] = ks_a[1:] != ks_a[:-1]
+                st_a = np.flatnonzero(bb)
+                ln_a = np.diff(np.append(st_a, len(ks_a)))
+                edge_pos = {int(ks_a[s_]): (int(s_), int(l_))
+                            for s_, l_ in zip(st_a, ln_a)}
+
+                for s0, l0 in zip(st0[ln0 > 1], ln0[ln0 > 1]):
+                    group = order0[s0: s0 + int(l0)]
+                    if len(group) <= 1:
+                        continue
+                    group_set = set(int(x) for x in group)
+                    best_keep = int(group[0])
+                    best_score = -10 ** 9
+                    for cand in group:
+                        fc = faces0[cand]
+                        sc = 0
+                        for e_i in range(3):
+                            u = int(fc[e_i])
+                            v = int(fc[(e_i + 1) % 3])
+                            lo_e = u if u < v else v
+                            hi_e = v if u < v else u
+                            d_e = 1 if u < v else -1
+                            info = edge_pos.get(lo_e * (nv0 + 1) + hi_e)
+                            if not info:
+                                continue
+                            s_, l_ = info
+                            for p_ in range(s_, s_ + l_):
+                                other = int(f_a[p_])
+                                if other in group_set:
+                                    continue
+                                sc += 1 if d_a[p_] != d_e else -1
+                        if sc > best_score:
+                            best_score = sc
+                            best_keep = int(cand)
+                    keep0[group] = False
+                    keep0[best_keep] = True
+
+                kill0 = np.flatnonzero(~keep0)
+                if len(kill0):
+                    m.update_faces(keep0)
+                    m.remove_unreferenced_vertices()
+                    log(f"删除同顶点集重复面：{len(kill0)} 个（保留绕序一致者）")
+    except Exception as exc:
+        log(f"同顶点集去重跳过：{exc}")
+
+    total_removed = 0
+    for r in range(rounds):
+        faces = np.asarray(m.faces, dtype=np.int64)
+        if len(faces) == 0:
+            break
+        nv = int(m.vertices.shape[0])
+        nf = len(faces)
+
+        a0, a1, a2 = faces[:, 0], faces[:, 1], faces[:, 2]
+        lo = np.concatenate([np.minimum(a0, a1),
+                             np.minimum(a1, a2),
+                             np.minimum(a2, a0)])
+        hi = np.concatenate([np.maximum(a0, a1),
+                             np.maximum(a1, a2),
+                             np.maximum(a2, a0)])
+        face_of_edge = np.repeat(np.arange(nf), 3)
+        key = lo * (nv + 1) + hi
+
+        order = np.argsort(key, kind="stable")
+        ks = key[order]
+        fso = face_of_edge[order]
+        boundary = np.empty(len(ks), dtype=bool)
+        boundary[0] = True
+        boundary[1:] = ks[1:] != ks[:-1]
+        seg_start = np.flatnonzero(boundary)
+        seg_len = np.diff(np.append(seg_start, len(ks)))
+        dup = seg_len > 2
+
+        if not dup.any():
+            if r == 0:
+                log("非流形边收尾：已无多余共享面")
+            break
+
+        kill = []
+        for st, ln in zip(seg_start[dup], seg_len[dup]):
+            kill.extend(fso[st + 2: st + int(ln)].tolist())
+        kill = np.unique(np.asarray(kill, dtype=np.int64)) if kill else np.zeros(0, np.int64)
+        if len(kill) == 0:
+            break
+
+        keep = np.ones(nf, dtype=bool)
+        keep[kill] = False
+        m.update_faces(keep)
+        m.remove_unreferenced_vertices()
+        total_removed += len(kill)
+        log(f"非流形边收尾 第{r+1}轮：删除 {len(kill)} 面")
+
+    if total_removed:
+        log(f"非流形边收尾：共删除 {total_removed} 面")
+    return m
+
+
 def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> trimesh.Trimesh:
     m = mesh.copy()
     m.remove_unreferenced_vertices()
@@ -933,7 +1102,17 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
             # 折叠面会被后面的 nondegenerate_faces / 退化面清理一并处理。
             pass
         if HAS_MESHLAB:
-            # 非流形边会阻塞后续补洞（MeshLab 要求 edge-manifold），必须先清
+            # 非流形边会阻塞后续补洞（MeshLab 要求 edge-manifold），必须先清。
+            #
+            # 但 MeshLab 的 "Remove Faces" 会删错面：实测「立方体 + 一个反序
+            # 重复面」时它保留了反序面、删掉了正确面，导致 winding=False，
+            # 切片软件报「反向面片」。
+            # 所以先用纯 numpy 版本把同顶点集的重复面清掉（保留绕序正确者），
+            # 再交给 MeshLab —— 此时它已无可删。
+            try:
+                m = _purge_nonmanifold_edges(m, log, rounds=1)
+            except Exception as exc:
+                log(f"MeshLab 前去重跳过：{exc}")
             try:
                 m = _ml_filter(m, "meshing_repair_non_manifold_edges", method="Remove Faces")
             except Exception:
@@ -943,6 +1122,15 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
             except Exception:
                 pass
     m.remove_unreferenced_vertices()
+
+    # 收尾：MeshLab 清不净的非流形边用纯 numpy 兜底。
+    # 用户模型实测残留 7 条，Bambu Studio 会同时报「非流形边」和「反向面片」
+    # （两者是同一批重叠面造成的）。
+    try:
+        m = _purge_nonmanifold_edges(m, log)
+    except Exception as exc:
+        log(f"非流形边收尾跳过：{exc}")
+
     return m
 
 
@@ -974,6 +1162,7 @@ def _strip_degenerate(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trim
         except Exception:
             pass
         log(f"清理退化面：{removed} 个")
+
     return m
 
 
