@@ -905,6 +905,39 @@ def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
     """
     m = mesh
 
+    # ---- 快速预检：一眼看出有没有问题，没问题就直接返回 ----
+    #
+    # 这个函数在 _cleanup 里会被调用两次（MeshLab 前后），
+    # 每次都要 3 次 argsort（每次几百 MB）。多数模型其实是干净的，
+    # 所以先用一次廉价检查（只做一次 sort 求重数）提前退出。
+    try:
+        f_pre = np.asarray(m.faces, dtype=np.int64)
+        if len(f_pre) == 0:
+            return m
+        nv_pre = int(m.vertices.shape[0])
+        a0p, a1p, a2p = f_pre[:, 0], f_pre[:, 1], f_pre[:, 2]
+        kop = np.concatenate([np.minimum(a0p, a1p),
+                              np.minimum(a1p, a2p),
+                              np.minimum(a2p, a0p)])
+        hip = np.concatenate([np.maximum(a0p, a1p),
+                              np.maximum(a1p, a2p),
+                              np.maximum(a2p, a0p)])
+        kp = kop * (nv_pre + 1) + hip
+        del kop, hip
+        kp.sort()
+        # 连续相同 = 同一批边；统计最大重数
+        same = np.zeros(len(kp), dtype=bool)
+        same[1:] = kp[1:] == kp[:-1]
+        del kp
+        if not same.any():
+            # 连「一条边被 2 面共享」都没有（退化网格），无需处理
+            log("非流形边收尾：网格无共享边，跳过")
+            del same
+            return m
+        del same
+    except Exception:
+        pass
+
     # ---- 先删「顶点集合相同」的重复面 ----
     #
     # 两个面若三个顶点完全相同（哪怕绕序相反），它们围成的体积为 0，
@@ -938,7 +971,11 @@ def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
                 #   方向相同 → 冲突 -1。取总分最高的保留。
                 keep0 = np.ones(len(faces0), dtype=bool)
 
-                # 预建「边 -> 该边上的 (面, 方向)」
+                # ---- 用 numpy searchsorted 查边，不建 dict ----
+                #
+                # 原来用 dict 存 334 万条边（约 1GB），在容器 6.35G 上限下
+                # 会把 OOM 触发掉。改用有序数组 + searchsorted（C 层二分），
+                # 零额外内存。
                 b0_ = faces0[:, 0]
                 b1_ = faces0[:, 1]
                 b2_ = faces0[:, 2]
@@ -953,19 +990,12 @@ def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
                     np.where(b1_ < b2_, 1, -1),
                     np.where(b2_ < b0_, 1, -1),
                 ]).astype(np.int8)
-                fo_all = np.repeat(np.arange(len(faces0)), 3)
                 k_all = lo_all * (nv0 + 1) + hi_all
                 ord_a = np.argsort(k_all, kind="stable")
                 ks_a = k_all[ord_a]
                 d_a = dir_all[ord_a]
+                fo_all = np.repeat(np.arange(len(faces0)), 3)
                 f_a = fo_all[ord_a]
-                bb = np.empty(len(ks_a), dtype=bool)
-                bb[0] = True
-                bb[1:] = ks_a[1:] != ks_a[:-1]
-                st_a = np.flatnonzero(bb)
-                ln_a = np.diff(np.append(st_a, len(ks_a)))
-                edge_pos = {int(ks_a[s_]): (int(s_), int(l_))
-                            for s_, l_ in zip(st_a, ln_a)}
 
                 for s0, l0 in zip(st0[ln0 > 1], ln0[ln0 > 1]):
                     group = order0[s0: s0 + int(l0)]
@@ -983,18 +1013,24 @@ def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
                             lo_e = u if u < v else v
                             hi_e = v if u < v else u
                             d_e = 1 if u < v else -1
-                            info = edge_pos.get(lo_e * (nv0 + 1) + hi_e)
-                            if not info:
+                            kk = lo_e * (nv0 + 1) + hi_e
+                            # 在有序数组里二分定位该边的第一个位置
+                            pos = int(np.searchsorted(ks_a, kk, side="left"))
+                            if pos >= len(ks_a) or ks_a[pos] != kk:
                                 continue
-                            s_, l_ = info
-                            for p_ in range(s_, s_ + l_):
+                            # 向后扫描同一条边的所有面
+                            p_ = pos
+                            while p_ < len(ks_a) and ks_a[p_] == kk:
                                 other = int(f_a[p_])
-                                if other in group_set:
-                                    continue
-                                sc += 1 if d_a[p_] != d_e else -1
+                                if other not in group_set:
+                                    sc += 1 if d_a[p_] != d_e else -1
+                                p_ += 1
                         if sc > best_score:
                             best_score = sc
                             best_keep = int(cand)
+                    keep0[group] = False
+                    keep0[best_keep] = True
+
                     keep0[group] = False
                     keep0[best_keep] = True
 

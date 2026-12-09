@@ -13,7 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/requirements.txt
-RUN pip wheel --wheel-dir /wheels -r /tmp/requirements.txt
+# --retries/--timeout：阿里云 mirror 偶发读超时会让整个构建白跑十几分钟，
+# 加大重试次数和单次超时；--prefer-binary 优先拿预编译 wheel，省编译时间。
+RUN pip wheel --wheel-dir /wheels -r /tmp/requirements.txt \
+        --retries 10 --timeout 120 --prefer-binary
 
 # ---------- 阶段 2：运行镜像 ----------
 FROM python:3.12-slim-bookworm AS runtime

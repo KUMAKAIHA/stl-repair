@@ -211,29 +211,105 @@ function buildView(pos, boundaryPos) {
  * 显示某个视图。view 是 { pos, boundaryPos }，key 用来缓存（'before' / 'after'）。
  * 命中缓存时只做一次 group 换节点，毫秒级。
  */
+/**
+ * 把 group 的子节点切换到指定缓存条目（零 GPU 重传）。
+ *
+ * 做法：所有缓存条目都挂在 group 下，只改 visible。
+ * 这样 GPU 缓冲只上传一次，切换视图是纯属性赋值（微秒级）。
+ */
+function switchGroupTo(entry) {
+  const wanted = new Set();
+  if (entry.obj) wanted.add(entry.obj);
+  if (entry.lines) wanted.add(entry.lines);
+
+  // 把所有缓存条目挂到 group（首次），并按是否属于当前视图设可见性
+  for (const k in state.built) {
+    const e = state.built[k];
+    if (!e || !e.obj) continue;
+    if (!e.obj.parent) group.add(e.obj);
+    if (e.lines && !e.lines.parent) group.add(e.lines);
+  }
+  // 只处理「本函数挂上去的」缓存对象，别碰地面网格/手柄等其它子节点
+  for (const k in state.built) {
+    const e = state.built[k];
+    if (!e || !e.obj) continue;
+    const on = wanted.has(e.obj);
+    e.obj.visible = on;
+    if (e.lines) e.lines.visible = on;
+  }
+  requestRender();
+}
+
 function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = false) {
   const cacheKey = key || null;
 
   if (cacheKey && state.built[cacheKey] && state.built[cacheKey].posRef === pos) {
+    const _t0 = performance.now();
     const cached = state.built[cacheKey];
-    clearGroup(false);              // 不销毁几何（还在缓存里）
-    group.add(cached.obj);
-    if (cached.lines) group.add(cached.lines);
+    /*
+     * 零成本切换：两个视图都留在 group 里，只切换 visible。
+     *
+     * 原来每次 clearGroup() + group.add() 会让 three.js 把
+     * 79MB 顶点缓冲重新提交给 GPU（220万面），主线程和 GPU 都要卡几秒。
+     * 现在把「当前视图」的 children 置为可见、其它的隐藏，
+     * GPU 缓冲只在首次 buildView 时上传一次。
+     */
+    switchGroupTo(cached);
     frameCamera(cached.size, keepCamera);
+    /*
+     * 缓存命中时也必须把 extras 挂到新对象上。
+     *
+     * 原来这里直接 return，手柄仍指向「切换前那个 mesh」——
+     * 表现是拖拽手柄没反应、尺寸 HUD 不动，用户感觉「切换后卡住了」。
+     * 这里只做 attach（轻量：改 TransformControls 的目标），
+     * 不重建地面网格、不重算 origSize。
+     */
+    if (state.extras) {
+      state.extras.attach(cached.obj);
+      state.extras.setEnabled(true);
+      state.extras.setMode('rotate');
+      refreshSizeHud();
+    }
+    if (window.__STL_PERF__) {
+      console.debug(`[perf] showTriangles 缓存命中(${cacheKey}) `
+        + `${(performance.now() - _t0).toFixed(1)}ms · `
+        + `${cached.size ? Math.round(cached.size.x) + 'mm' : ''}`);
+    }
     return;
   }
 
+  const _tb = performance.now();
   const view = buildView(pos, boundaryPos);
+  if (window.__STL_PERF__) {
+    console.debug(`[perf] buildView(${cacheKey}) ${(performance.now() - _tb).toFixed(1)}ms `
+      + `· ${(pos.length / 9).toLocaleString()} 面`);
+  }
   if (cacheKey) {
     // 同一个 key 的旧缓存要释放掉，否则内存翻倍
     const oldEntry = state.built[cacheKey];
-    if (oldEntry) disposeEntry(oldEntry);
+    if (oldEntry) {
+      // 先从 group 摘下来再释放，避免残留引用
+      if (oldEntry.obj && oldEntry.obj.parent) {
+        oldEntry.obj.parent.remove(oldEntry.obj);
+      }
+      if (oldEntry.lines && oldEntry.lines.parent) {
+        oldEntry.lines.parent.remove(oldEntry.lines);
+      }
+      disposeEntry(oldEntry);
+    }
     state.built[cacheKey] = { ...view, posRef: pos };
   }
 
-  clearGroup(true);
-  group.add(view.obj);
-  if (view.lines) group.add(view.lines);
+  /*
+   * 注意：这里不再 clearGroup(true)。
+   *
+   * 原来的 clearGroup(true) 会把「另一个视图」的缓存对象也从 group 摘掉
+   * 并销毁材质/几何 —— 但只要用户切回去，就得重新 buildView，
+   * 660 万顶点 computeVertexNormals + GPU 上传要卡好几秒。
+   *
+   * 现在所有缓存条目都留在 group 里，用 visible 切换。
+   */
+  switchGroupTo(cacheKey ? state.built[cacheKey] : view);
   frameCamera(view.size, keepCamera);   // 内部会 requestRender()
 
   // 通知视图增强模块：更新角落尺寸、重建地面网格、把手柄挂到当前网格
@@ -639,9 +715,13 @@ async function handleFile(file) {
   state.fileSize = fmtBytes(file.size);
   state.before = state.after = state.beforeDiag = state.afterDiag = null;
   state.jobId = null;
-  // 换文件必须清掉几何缓存，否则会显示上一个模型的残留
+  // 换文件必须清掉几何缓存，否则会显示上一个模型的残留。
+  // 注意：现在缓存对象常驻 group（靠 visible 切换），所以要先摘下来再销毁。
   for (const k of Object.keys(state.built)) {
-    disposeEntry(state.built[k]);
+    const e = state.built[k];
+    if (e?.obj?.parent) e.obj.parent.remove(e.obj);
+    if (e?.lines?.parent) e.lines.parent.remove(e.lines);
+    disposeEntry(e);
     delete state.built[k];
   }
   $('#workspace').classList.add('hidden');
