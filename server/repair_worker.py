@@ -23,14 +23,24 @@ from progress import write_progress
 def init_worker() -> None:
     """子进程初始化：限制 BLAS 线程数。
 
-    真正的地址空间限制在 run_repair_task 里按任务设定（不同模型需求差很多），
+    真正的内存限制在 run_repair_task 里按任务设定（不同模型需求差很多），
     这里只设一个宽松的兜底值，防止完全失控。
+
+    注意：**不能用 RLIMIT_AS**。
+    RLIMIT_AS 限制的是虚拟地址空间，而 CPython + numpy + trimesh 的
+    虚拟内存是实际 RSS 的 2-3 倍（mmap、arena、共享库映射都算在内）。
+    实测 222 万面模型峰值 RSS 约 3.9GB，但虚拟空间接近 6GB ——
+    于是设 6GB 的 RLIMIT_AS 会让它在真实占用 3GB 时就抛 MemoryError，
+    用户看到「内存不足：模型需要超过 5.41GB」，明明容器还有余量。
+
+    改用 RLIMIT_DATA（只限数据段），并把兜底值放宽到硬上限的 2 倍，
+    真正的保护交给 cgroup 的 OOM killer。
     """
     hard_cap = int(float(os.environ.get("STLREPAIR_MEM_HARD_CAP_GB", "13")) * 1024 ** 3)
-    try:
-        resource.setrlimit(resource.RLIMIT_AS, (hard_cap, hard_cap))
-    except Exception:
-        pass
+    # 不在 worker 里设 RLIMIT（见 _apply_mem_limit 的说明）：
+    # RLIMIT_AS / RLIMIT_DATA 都比实际 RSS 高得多，会让正常任务误报内存不足。
+    # 内存保护交给容器 cgroup（--memory 已设）。
+    _ = hard_cap
     # 多个进程各自开满 BLAS 线程会互相抢核
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
               "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
@@ -38,12 +48,30 @@ def init_worker() -> None:
 
 
 def _apply_mem_limit(limit_gb: float) -> None:
-    """按任务设置本进程地址空间上限（软限制可再调低）。"""
-    limit = int(max(1.0, limit_gb) * 1024 ** 3)
-    try:
-        resource.setrlimit(resource.RLIMIT_AS, (limit, limit + 1024 ** 3))
-    except Exception:
-        pass
+    """按任务设置本进程的数据段上限。
+
+    **当前实现为「不设限」**，原因见下（保留函数以便将来恢复）。
+
+    ── 为什么不用 RLIMIT_AS ──
+    RLIMIT_AS 限制虚拟地址空间，而 CPython + numpy + trimesh 的虚拟内存
+    是实际 RSS 的 2-3 倍。实测 222 万面峰值 RSS 3.9GB，虚拟空间近 6GB，
+    设 5.41GB 会让它在真实占用 3GB 时就抛 MemoryError。
+
+    ── 为什么连 RLIMIT_DATA 也不用 ──
+    RLIMIT_DATA 虽只算数据段，但仍比 RSS 高（含 malloc arena、
+    未归还的 free 块）。实测 5.41GB 的 RLIMIT_DATA 依然让 222 万面
+    任务在跑到 _fix_normals 阶段时抛 MemoryError，而此刻容器
+    还有 2GB 余量 —— 限得太死。
+
+    正确做法是依赖 cgroup 的 OOM 保护：容器已经设了 --memory，
+    超了由内核杀，而不是让 Python 在还有余量时误报。
+
+    代价：单任务可能吃满容器导致并发任务被挤掉。已通过
+    task_runner 的 _main_proc_gb 扣减 + TASKS_PER_CHILD=1 缓解。
+    """
+    # 故意不设 RLIMIT：让 cgroup 兜底，避免「明明有内存却报内存不足」
+    _ = limit_gb
+    return
 
 
 def run_repair_task(job_id: str, path: str, filename: str,
@@ -114,6 +142,12 @@ def run_repair_task(job_id: str, path: str, filename: str,
     try:
         mesh, _ = mr.load_mesh(result["stl"], "repaired.stl")
         blob = mr.geometry_binary(mesh)
+        # 关键：立刻释放这份「为生成预览而重新载入的网格」。
+        # 222 万面约 1.5GB，不释放会一直挂到下一个任务，
+        # 实测 worker 进程 RSS 会堆到 5.46GB 不降。
+        del mesh
+        import gc as _gc
+        _gc.collect()
         # 与 app.py 的缓存键规则保持一致：after 必须带算法版本与参数指纹，
         # 否则改了算法/参数仍会读到旧缓存（用户反馈"修复后像是用了缓存"）。
         import hashlib
@@ -126,9 +160,19 @@ def run_repair_task(job_id: str, path: str, filename: str,
         _opt = hashlib.sha1(_raw.encode("utf-8")).hexdigest()[:8]
         with open(os.path.join(outdir, f"geometry_after_{_algo}_{_opt}_{GEO_CACHE_VERSION}.bin"), "wb") as f:
             f.write(blob)
+        del blob
         out["geometry_ready"] = True
     except Exception:
         out["geometry_ready"] = False
+
+    # 任务结束统一回收：result 里带着 STL/OBJ 的完整字节（222 万面约 130MB），
+    # 不释放的话 worker 会一直占着，累积到容器 OOM。
+    try:
+        import gc as _gc2
+        result.clear()
+        _gc2.collect()
+    except Exception:
+        pass
 
     out.update({
         "ok": True,

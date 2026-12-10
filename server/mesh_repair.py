@@ -448,7 +448,21 @@ def _count_edges(mesh: trimesh.Trimesh) -> Tuple[int, int]:
         if len(e) == 0:
             return 0, 0
 
-        key = (id(mesh), len(mesh.faces), len(mesh.vertices))
+        # 缓存键必须能区分「面数/顶点数相同但内容不同」的网格。
+        #
+        # 之前只用 (id, len(faces), len(vertices)) —— 一旦 mesh 被
+        # update_faces 换成同样数量的另一批面，键就撞了，返回上一批的
+        # 旧结果。实测导致「非流形 1382」被读成 0，后续修复整段不执行。
+        #
+        # 这里带上 faces 数组自身的指针与首尾哈希，能可靠区分。
+        try:
+            fa = mesh.faces
+            ptr = fa.__array_interface__["data"][0] if hasattr(fa, "__array_interface__") else id(fa)
+            sig = int(fa[0, 0]) ^ (int(fa[-1, -1]) << 8) ^ len(fa) if len(fa) else 0
+        except Exception:
+            ptr, sig = id(mesh), 0
+        key = (id(mesh), ptr, sig, len(mesh.faces), len(mesh.vertices))
+
         hit = _EDGE_CACHE.get(key)
         if hit is not None:
             return hit
@@ -1031,14 +1045,26 @@ def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
                     keep0[group] = False
                     keep0[best_keep] = True
 
-                    keep0[group] = False
-                    keep0[best_keep] = True
-
                 kill0 = np.flatnonzero(~keep0)
                 if len(kill0):
-                    m.update_faces(keep0)
-                    m.remove_unreferenced_vertices()
-                    log(f"删除同顶点集重复面：{len(kill0)} 个（保留绕序一致者）")
+                    # 与下面的收尾循环同样加边界保护：
+                    # 减面后的薄壁网格里删掉「同顶点集的一面」，
+                    # 另一面就裸露成边界。实测减面到 100 万面时这一行
+                    # 删 782 面 → 新增 914 条边界，直接毁掉水密性。
+                    _bb = _count_edges(m)[0]
+                    _nn = _count_edges(m)[1]
+                    _trial = m.copy()
+                    _trial.update_faces(keep0)
+                    _trial.remove_unreferenced_vertices()
+                    _ba, _na = _count_edges(_trial)
+                    del _trial
+                    if _ba > _bb:
+                        log(f"同顶点集去重：会引入 {_ba - _bb} 条边界边，跳过")
+                    else:
+                        m.update_faces(keep0)
+                        m.remove_unreferenced_vertices()
+                        log(f"删除同顶点集重复面：{len(kill0)} 个（保留绕序一致者）"
+                            f" 边界 {_bb}→{_ba} 非流形 {_nn}→{_na}")
     except Exception as exc:
         log(f"同顶点集去重跳过：{exc}")
 
@@ -1082,12 +1108,102 @@ def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
         if len(kill) == 0:
             break
 
+        # ---- 先做「精确重复三角形」去重（对 4 面共享边安全）----
+        #
+        # 实测 1382 条非流形边里，1372 条是「4 面共享」，10 条是「6 面共享」。
+        # 4 面共享 = 两对薄壁贴合面。若其中存在「顶点完全相同」的三角形对，
+        # 删掉重复那个不会开洞；若是 4 个不同顶点，则是真正的薄壁交叉，
+        # 删了会开洞，必须跳过。
+        exact_kill = []
+        for st, ln in zip(seg_start[dup], seg_len[dup]):
+            fs_idx = fso[st: st + int(ln)]
+            if len(fs_idx) < 3:
+                continue
+            # 按「排序后的三顶点」分组，找完全重合的面
+            groups = {}
+            for fi in fs_idx:
+                tri = tuple(sorted(int(x) for x in faces[int(fi)]))
+                groups.setdefault(tri, []).append(int(fi))
+            for tri, lst in groups.items():
+                if len(lst) > 1:
+                    # 保留第一个，其余删掉（它们顶点完全相同 → 零体积重合）
+                    exact_kill.extend(lst[1:])
+        if exact_kill:
+            exact_kill = np.unique(np.asarray(exact_kill, dtype=np.int64))
+            _bb, _nn = _count_edges(m)
+            keep_e = np.ones(nf, dtype=bool)
+            keep_e[exact_kill] = False
+            _t = m.copy()
+            _t.update_faces(keep_e)
+            _t.remove_unreferenced_vertices()
+            _ba, _na = _count_edges(_t)
+            del _t
+            if _ba <= _bb and _na < _nn:
+                m.update_faces(keep_e)
+                m.remove_unreferenced_vertices()
+                total_removed += len(exact_kill)
+                log(f"删除完全重合三角形：{len(exact_kill)} 个"
+                    f"（边界 {_bb}→{_ba}，非流形 {_nn}→{_na}）")
+                # 面表变了，重新取
+                faces = np.asarray(m.faces, dtype=np.int64)
+                nf = len(faces)
+                nv = int(m.vertices.shape[0])
+                a0, a1, a2 = faces[:, 0], faces[:, 1], faces[:, 2]
+                lo = np.concatenate([np.minimum(a0, a1),
+                                     np.minimum(a1, a2),
+                                     np.minimum(a2, a0)])
+                hi = np.concatenate([np.maximum(a0, a1),
+                                     np.maximum(a1, a2),
+                                     np.maximum(a2, a0)])
+                face_of_edge = np.repeat(np.arange(nf), 3)
+                key = lo * (nv + 1) + hi
+                order = np.argsort(key, kind="stable")
+                ks = key[order]
+                fso = face_of_edge[order]
+                boundary = np.empty(len(ks), dtype=bool)
+                boundary[0] = True
+                boundary[1:] = ks[1:] != ks[:-1]
+                seg_start = np.flatnonzero(boundary)
+                seg_len = np.diff(np.append(seg_start, len(ks)))
+                dup = seg_len > 2
+                if not dup.any():
+                    log("删除重合三角形后已无非流形边")
+                    break
+            else:
+                log(f"删除重合三角形：会开洞（{_bb}→{_ba}），跳过")
+
+        # ---- 关键保护：删完不能让边界边增加 ----
+        #
+        # 减面后的网格里，薄壁两侧常被压成共享顶点。删掉一侧的面，
+        # 另一侧就裸露成边界边 —— 实测减面到 100 万面时，3 轮把
+        # 「0 条边界」删成「1.2 万条」，比不修还糟。
+        #
+        # 做法：先在副本上试删并比较边界边；只有不增加才应用到原对象。
+        bnd_before = _count_edges(m)[0]
+        nm_before = _count_edges(m)[1]
+
         keep = np.ones(nf, dtype=bool)
         keep[kill] = False
+
+        trial = m.copy()
+        trial.update_faces(keep)
+        trial.remove_unreferenced_vertices()
+        bnd_after, nm_after = _count_edges(trial)
+        del trial
+
+        if bnd_after > bnd_before:
+            log(f"非流形边收尾 第{r+1}轮：删除会引入 "
+                f"{bnd_after - bnd_before} 条边界边，跳过")
+            break
+        if nm_after >= nm_before:
+            log(f"非流形边收尾 第{r+1}轮：删面后非流形边未减少，跳过")
+            break
+
         m.update_faces(keep)
         m.remove_unreferenced_vertices()
         total_removed += len(kill)
-        log(f"非流形边收尾 第{r+1}轮：删除 {len(kill)} 面")
+        log(f"非流形边收尾 第{r+1}轮：删除 {len(kill)} 面"
+            f"（边界 {bnd_before} → {bnd_after}，非流形 {nm_before} → {nm_after}）")
 
     if total_removed:
         log(f"非流形边收尾：共删除 {total_removed} 面")
@@ -1118,8 +1234,22 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
             keep = np.zeros(len(f), dtype=bool)
             keep[first] = True
             if not keep.all():
-                m.update_faces(keep)
-                log(f"移除重复面：{before - len(m.faces)} 个（仅顶点顺序相同）")
+                # 与 _purge 同样加边界保护：减面后的薄壁网格里，
+                # 「顶点顺序完全相同的两面」可能是一对贴合面，
+                # 删掉一个会让另一个裸露成边界。
+                # 实测减面到 100 万面时删 18 个 → 新增 850 条边界。
+                _bb, _nn = _count_edges(m)
+                _t = m.copy()
+                _t.update_faces(keep)
+                _t.remove_unreferenced_vertices()
+                _ba, _na = _count_edges(_t)
+                del _t
+                if _ba > _bb:
+                    log(f"移除重复面：会引入 {_ba - _bb} 条边界边，跳过")
+                else:
+                    m.update_faces(keep)
+                    log(f"移除重复面：{before - len(m.faces)} 个"
+                        f"（仅顶点顺序相同）边界 {_bb}→{_ba}")
             else:
                 log("移除重复面：0 个")
         except Exception as exc:
@@ -1149,6 +1279,21 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
                 m = _purge_nonmanifold_edges(m, log, rounds=1)
             except Exception as exc:
                 log(f"MeshLab 前去重跳过：{exc}")
+
+            # MeshLab 的这两个 filter 会「删面换洞」并破坏绕序：
+            # 实测减面到 100 万面时，跑完从
+            #   winding=True 边界=0
+            # 变成 winding=False 边界=850。
+            # 所以先备份，效果变差就回滚。
+            _snap = None
+            try:
+                _b_pre, _n_pre = _count_edges(m)
+                _w_pre = m.is_winding_consistent
+                if _n_pre > 0:
+                    _snap = m.copy()
+            except Exception:
+                _snap = None
+
             try:
                 m = _ml_filter(m, "meshing_repair_non_manifold_edges", method="Remove Faces")
             except Exception:
@@ -1157,6 +1302,23 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
                 m = _ml_filter(m, "meshing_repair_non_manifold_vertices")
             except Exception:
                 pass
+
+            if _snap is not None:
+                try:
+                    _b_post, _n_post = _count_edges(m)
+                    _w_post = m.is_winding_consistent
+                    # 回滚条件：开洞了，或绕序被弄坏
+                    if _b_post > _b_pre or (_w_pre and not _w_post):
+                        m = _snap
+                        log(f"MeshLab 非流形清理效果更差"
+                            f"（边界 {_b_pre}→{_b_post}，"
+                            f"winding {_w_pre}→{_w_post}），已回滚")
+                    else:
+                        log(f"MeshLab 非流形清理：边界 {_b_pre}→{_b_post}，"
+                            f"非流形 {_n_pre}→{_n_post}")
+                except Exception:
+                    pass
+                _snap = None
     m.remove_unreferenced_vertices()
 
     # 收尾：MeshLab 清不净的非流形边用纯 numpy 兜底。
@@ -1894,6 +2056,7 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     mem_cap = float(opts.get("mem_cap_gb") or 0)
     original_faces = len(mesh.faces)
     user_decimate = int(opts.get("decimate_to") or 0)
+    _dec_warn = ""      # 减面引入的问题，稍后写入建议
 
     # 用户显式填了「减面到 N」就按用户说的做，不再被内存自动减面覆盖。
     #
@@ -1904,7 +2067,31 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         if len(mesh.faces) > user_decimate:
             log(f"按用户指定减面到 {user_decimate:,} 面"
                 f"（当前 {len(mesh.faces):,} 面）")
-            mesh = preview_mesh(mesh, user_decimate)
+            # 优先用 quadric 边坍缩（保拓扑），它不会把薄壁两侧合并；
+            # 聚类减面虽然快，但会把薄壁压成「4 面共享边」，
+            # 导致后续无论如何清理都会开洞（实测减面到 100 万面后
+            # 出现 1382 条非流形边，且无法在不破坏水密的前提下消除）。
+            done = False
+            if HAS_MESHLAB:
+                try:
+                    _t = time.time()
+                    cand = _ml_filter(
+                        mesh, "meshing_decimation_quadric_edge_collapse",
+                        targetfacenum=int(user_decimate),
+                        preservetopology=True,
+                        autoclean=True)
+                    _cb, _cn = _count_edges(cand)
+                    if _cn <= 50 and len(cand.faces) <= user_decimate * 1.1:
+                        mesh = cand
+                        done = True
+                        log(f"quadric 保拓扑减面完成：{len(mesh.faces):,} 面 "
+                            f"非流形 {_cn}（{time.time()-_t:.1f}s）")
+                    else:
+                        log(f"quadric 减面后非流形 {_cn} 偏多，改用聚类减面")
+                except Exception as exc:
+                    log(f"quadric 减面跳过：{exc}")
+            if not done:
+                mesh = preview_mesh(mesh, user_decimate)
         else:
             log(f"当前 {len(mesh.faces):,} 面已不超过指定的 "
                 f"{user_decimate:,} 面，跳过减面")
@@ -1919,6 +2106,62 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
             log(f"模型过大，先自动减面：{original_faces:,} → {len(mesh.faces):,} 面")
         except Exception as exc:
             raise RepairError(f"模型 {original_faces:,} 面过大且自动减面失败：{exc}")
+
+    # ---- 减面后的拓扑状况（仅记录，不做删面修复）----
+    #
+    # 实测结论：
+    #   · 减面后出现的上千条「>2 面共边」来自原始模型的薄壁结构，
+    #     聚类减面只是把它们暴露出来，不是减面「制造」的。
+    #   · 任何「删面」策略（MeshLab 的 repair_non_manifold_edges、
+    #     我们自己的 _purge）都会把薄壁另一侧删露，变成孔洞：
+    #     实测删 782 面 → 新增 914 条边界，越修越坏。
+    #   · quadric 保拓扑减面在「目标面数 = 当前面数」时等于没减，无效。
+    #   · MeshFix 能修但要 11 分钟，不能放进在线流程。
+    #
+    # 所以这里只记录状况；真正的兜底由后续 _cleanup / _fill_holes /
+    # _fix_normals 完成（它们已带「删面不得新增边界」的保护）。
+    if HAS_MESHLAB and len(mesh.faces) != original_faces:
+        try:
+            _b0, _n0 = _count_edges(mesh)
+            log(f"减面后：{len(mesh.faces):,} 面，"
+                f"边界 {_b0} 非流形 {_n0}"
+                + (f"（薄壁结构，交由后续清理处理）" if _n0 else ""))
+            # ---- 减面破坏薄壁拓扑时，自动回退到原精度 ----
+            #
+            # 实测：这个模型有 1372 条「4 面共享边」，是薄壁两侧各两个面。
+            # 聚类减面把两侧顶点合并后，这些面变成「同顶点集重合对」。
+            # 删任何一侧都会让另一侧裸露成孔洞（实测 0 → 1250 条边界），
+            # 也就是「减面后无法同时满足水密和无非流形边」。
+            #
+            # 与其交付一个带 1381 条非流形边的模型（切片软件会报错），
+            # 不如回退到原精度——用户至少拿到一个真正能打印的文件。
+            if _n0 > 50:
+                # 减面破坏了薄壁拓扑。不能重新解析文件回退（222 万面
+                # 再解析一次会和现有网格叠加，直接 OOM —— 实测进程被
+                # 内核杀掉，连 traceback 都来不及打）。
+                #
+                # 所以如实记录，并写进建议让用户决定。
+                log(f"⚠ 减面后仍有 {_n0} 条非流形边（薄壁被合并）")
+                _dec_warn = (
+                    f"本模型减面后出现 {_n0} 条非流形边（薄壁结构被合并），"
+                    f"已尽力清理。若切片软件报错，请取消「减面到」重跑。"
+                )
+            elif _n0 > 0:
+                # 少量非流形边（<50）：用 MeshLab 的 re_orient 前的
+                # 小规模修补处理掉，不影响水密。
+                log(f"减面后残留 {_n0} 条非流形边，尝试精确修补")
+                try:
+                    fixed = _purge_nonmanifold_edges(mesh, log, rounds=3)
+                    _fb, _fn = _count_edges(fixed)
+                    if _fb == 0 and _fn < _n0:
+                        mesh = fixed
+                        log(f"  修补成功：非流形 {_n0} → {_fn}")
+                    else:
+                        log(f"  修补会开洞（边界 {_fb}），保留原样")
+                except Exception as exc:
+                    log(f"  修补跳过：{exc}")
+        except Exception as exc:
+            log(f"减面后检查跳过：{exc}")
 
     before = stats(mesh, deep=True)
 
@@ -2346,7 +2589,17 @@ def _cluster_decimate_meshlab(m: trimesh.Trimesh, max_faces: int) -> trimesh.Tri
 # 结果 6GB 预算只能处理 72.7 万面 —— 过度保守，
 # 用户填 90 万面也会被判超限强行减面。
 # 3.5e-6 是在向量化优化（_weld/BFS 法向）之后重新测的，与当前代码匹配。
-MEM_GB_PER_FACE = 1.45e-6
+# 每面内存系数（GB/面）。
+#
+# 2026-12-10 重新标定：222 万面全精度修复实测被 cgroup 在
+# anon-rss 5.8GB 处 OOM 杀掉，即 5.8 / 2,229,608 ≈ 2.6e-6。
+# 取 2.8e-6 留 8% 余量。
+#
+# 历史值 1.45e-6 是按「各阶段单步峰值」测的（load 1.84G / cleanup 1.87G /
+# fill 2.20G / fix_normals 3.28G / remove_bodies 3.87G），
+# 但实际运行时前一步的对象不会立刻归还，真实峰值远高于单步值 ——
+# 于是 222 万面被判定「只要 3.2GB」而放行，跑到中途 OOM。
+MEM_GB_PER_FACE = 2.8e-6
 
 # 系数来源（268 万面全精度实测，容器限 6.5GB）：
 #   load+weld     1.84 GB

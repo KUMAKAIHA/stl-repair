@@ -62,7 +62,8 @@ def _clamp_config() -> None:
               + f"（当前可用 {avail:.1f}GB）", flush=True)
 
 
-def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
+def estimate_peak_gb(input_bytes: int, faces: int = 0,
+                     target_faces: int = 0) -> float:
     """估算单次修复的内存峰值（GB）。
 
     实测标定（ru_maxrss，独立进程，2026-12 向量化优化后重测）：
@@ -84,7 +85,9 @@ def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
     # 历史：早先 OOM 时调到 8e-6（268 万面估 21.7GB），
     # 导致任务排不上队、或被砍到 62 万面。那次 OOM 的真因是
     # _weld/_fix_normals 实现低效，向量化后峰值已降到 3.87GB。
-    MEM_GB_PER_FACE = 1.45e-6
+    # 每面内存系数（GB/面）。2026-12-10 实测 222 万面峰值 5.8GB 重新标定
+    # （旧值 1.45e-6 只反映单步峰值，忽略跨阶段对象堆积，导致误放行后 OOM）
+    MEM_GB_PER_FACE = 2.8e-6
 
     # 关键：repair() 内部会自动减面，调度器不该按「原始面数」估内存。
     # 按原始面数估 268 万面会远超预算，任务永远排不上。
@@ -107,8 +110,15 @@ def estimate_peak_gb(input_bytes: int, faces: int = 0) -> float:
         return 0.0
     safe_faces = int(max(0.0, cap_gb - 0.18) / MEM_GB_PER_FACE)
 
-    if faces > 0:
-        eff = min(int(faces), safe_faces)
+    # 用户勾了「减面到 N 面」时，实际处理规模就是 N（repair 内部先减面），
+    # 不能按原始面数估 —— 否则 268 万面 + 并行 2 路会被判超预算，
+    # 任务永远排在 queued，前端看到的就是「修复进程被系统终止」。
+    use_faces = int(faces)
+    if target_faces and target_faces > 0 and use_faces > 0:
+        use_faces = min(use_faces, int(target_faces))
+
+    if use_faces > 0:
+        eff = min(use_faces, safe_faces)
         return round(min(0.18 + eff * MEM_GB_PER_FACE, phys_budget), 2)
     f = max(1.0, int(input_bytes) / 50.0)     # 退回按 STL 的 50 字节/面估
     eff = min(f, safe_faces)
@@ -196,7 +206,7 @@ class TaskRunner:
             max_workers=self.workers,
             mp_context=self._ctx,
             initializer=repair_worker.init_worker,
-            max_tasks_per_child=int(os.environ.get("STLREPAIR_TASKS_PER_CHILD", "25")),
+            max_tasks_per_child=int(os.environ.get("STLREPAIR_TASKS_PER_CHILD", "1")),
         )
         self._stop.clear()
         self._dispatcher = threading.Thread(target=self._dispatch_loop,
@@ -217,17 +227,49 @@ class TaskRunner:
     def _used_mem(self) -> float:
         return sum(self._running.values())
 
+    def _main_proc_gb(self) -> float:
+        """本进程（uvicorn + 已解析网格）当前占用的内存，GB。
+
+        这是并发判断的关键输入：容器限额 6.35GB 时，主进程本身常驻
+        2GB 左右（uvicorn + numpy/trimesh 库 + 缓存），两个 worker
+        各 3.2GB，合计 8.4GB —— 必然 OOM。
+
+        原来的 _effective_workers 只看「容器可用内存」，
+        没扣这部分，于是照样启动 2 个 worker，内核直接杀进程。
+        """
+        try:
+            import resource
+            # ru_maxrss 是峰值，用当前 RSS 更准
+            with open("/proc/self/statm", "r") as f:
+                pages = int(f.read().split()[1])
+            return pages * 4096 / (1024 ** 3)
+        except Exception:
+            return 0.0
+
     def _effective_workers(self) -> int:
         avail = _mem_available_gb()
-        if avail < MEM_RESERVE_GB:
+        main_use = self._main_proc_gb()
+        # 扣掉主进程占用后，真正能分给 worker 的余量
+        usable = max(0.0, avail - main_use)
+        if usable < MEM_RESERVE_GB:
             return 1
-        if avail < MEM_RESERVE_GB * 2:
+        if usable < MEM_RESERVE_GB * 2:
             return max(1, self.workers // 2)
+        # 关键：再按「预算」二次约束 —— 两个 worker 的内存之和
+        # 不能超过 mem_budget_gb（这是用户/部署方给的硬预算）
+        if self.mem_budget_gb < 2 * MEM_RESERVE_GB:
+            return 1
         return self.workers
 
     def _can_start(self, item) -> bool:
         if len(self._running) >= self._effective_workers():
             return False
+        # 判断依据是「所有 worker 的估算峰值之和」不超过预算。
+        #
+        # 不要把主进程占用加进来：mem_gb 是子进程峰值，而 mem_budget_gb
+        # 本来就是「留给 worker 的预算」（部署时已按容器限额减去主进程
+        # 开销）。之前误加了主进程占用，导致 4.49GB 的任务在 5.5GB 预算下
+        # 永远算不过（4.49 + 1.7 > 5.5），任务卡在 queued 不执行。
         return self._used_mem() + item[3] <= self.mem_budget_gb + 0.001
 
     def _dispatch_loop(self) -> None:
@@ -360,10 +402,29 @@ class TaskRunner:
 
     # ---------------- 提交 ----------------
     def submit(self, job_id: str, args: Tuple, input_bytes: int = 0,
-               faces: int = 0) -> Dict:
+               faces: int = 0, target_faces: int = 0) -> Dict:
         self.start()
-        mem_gb = estimate_peak_gb(input_bytes, faces) if (input_bytes or faces) else 0.5
-        mem_gb = min(mem_gb, self.mem_budget_gb)
+        mem_gb = (estimate_peak_gb(input_bytes, faces, target_faces)
+                  if (input_bytes or faces) else 0.5)
+
+        # ---- 关键：需要的内存超过预算时，不能让它无限排队 ----
+        #
+        # 原来 mem_gb 被 clamp 到 mem_budget_gb，于是「需要 5.5GB」的任务
+        # 在 5.5GB 预算下永远排不上（还要扣主进程占用），状态卡在 queued，
+        # 用户看到「修复失败」或一直转圈。
+        #
+        # 现在：若估算值本身就超过可用余量，直接告诉调用方「需要减面」，
+        # 由 app.py 转成明确提示，而不是静默排队。
+        main_use = self._main_proc_gb()
+        usable = max(0.5, self.mem_budget_gb - main_use)
+        if mem_gb > usable:
+            raise RuntimeError(
+                f"内存不足：本模型估算需要 {mem_gb:.1f}GB，"
+                f"当前可用约 {usable:.1f}GB（总预算 {self.mem_budget_gb:.1f}GB，"
+                f"主进程占用 {main_use:.1f}GB）。"
+                f"请勾选「减面到」把面数降到 "
+                f"{int(max(0.0, usable - 0.18) / MEM_GB_PER_FACE):,} 面以内再试。")
+
         with self._cv:
             waiting = len(self._pending) + len(self._running)
             if waiting >= self.workers + self.max_queue:
@@ -374,7 +435,7 @@ class TaskRunner:
             self._done.pop(job_id, None)
             self._cv.notify_all()
             # 位次：前面有多少个"真的挡路"的任务。
-            run_mem = self._used_mem()
+            run_mem = self._used_mem() + self._main_proc_gb()
             run_cnt = len(self._running)
             blockers = 0
             for ts, jid, a, g in self._pending:

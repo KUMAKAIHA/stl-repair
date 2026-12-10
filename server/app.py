@@ -495,7 +495,44 @@ def repair(job_id: str, options: str = Form("{}")):
         raise HTTPException(410, "原始文件已不存在")
 
     faces = int((meta.get("before") or {}).get("faces") or 0)
-    mem_gb = task_runner.estimate_peak_gb(int(meta.get("size") or 0), faces)
+    # 用户勾「减面到 N 面」时，实际处理规模是 N，不是原始面数。
+    # 必须把 N 传给调度器，否则它按 268 万面估内存（约 4GB），
+    # 叠加 2 路并行直接判超预算 → 任务永远停在 queued，
+    # 前端只看到「修复进程被系统终止」。
+    try:
+        _dec = int(opts.get("decimate_to") or 0)
+    except Exception:
+        _dec = 0
+
+    # ---- 内存不够时自动减面，而不是拒绝任务 ----
+    #
+    # 222 万面全精度实测需要约 6GB，而容器只有 6.35GB（还要留给主进程）。
+    # 硬跑必被 cgroup OOM 杀掉；直接拒绝则用户什么都拿不到。
+    #
+    # 折中：按可用预算反推一个能跑的面数，自动加上 decimate_to，
+    # 并在日志里说清楚「为了不 OOM 减了多少」。
+    _auto_decimated = 0
+    try:
+        _budget = _runner.mem_budget_gb - _runner._main_proc_gb()
+        _need = task_runner.estimate_peak_gb(int(meta.get("size") or 0),
+                                             faces, _dec)
+        if _need > _budget and faces > 0:
+            # 按预算反推可处理面数（系数与 task_runner 内部保持一致）
+            _coef = 2.8e-6
+            _safe = int(max(0.0, _budget - 0.18) / _coef)
+            _safe = max(50_000, min(_safe, faces))
+            if _dec <= 0 or _dec > _safe:
+                _dec = _safe
+                opts["decimate_to"] = _safe
+                _auto_decimated = _safe
+                meta.setdefault("logs", []).append(
+                    f"内存预算 {_budget:.1f}GB 不足以全精度处理 "
+                    f"{faces:,} 面（需 {_need:.1f}GB），"
+                    f"已自动减面到 {_safe:,} 面以避免中断")
+    except Exception:
+        _auto_decimated = 0
+
+    mem_gb = task_runner.estimate_peak_gb(int(meta.get("size") or 0), faces, _dec)
     outdir = str(job_dir(job_id))
     try:
         queued = _runner.submit(
@@ -503,6 +540,7 @@ def repair(job_id: str, options: str = Form("{}")):
             (str(raw), meta["filename"], opts, outdir),
             input_bytes=int(meta.get("size") or 0),
             faces=faces,
+            target_faces=_dec,
         )
     except RuntimeError as exc:
         raise HTTPException(429, str(exc))
