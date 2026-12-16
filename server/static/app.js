@@ -553,7 +553,7 @@ function onWorkerMessage(e) {
       if (isIdentity(readTransform())) {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(stl);
-        a.download = base + '_repaired.stl';
+        a.download = base + '_fixed.stl';
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 4000);
       } else {
@@ -574,14 +574,14 @@ function onWorkerMessage(e) {
     const blob = new Blob([m.bytes], { type: 'model/stl' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = base + (m.transformed ? '_xform' : '') + '.stl';
+    a.download = base + (m.transformed ? '_fixed_xform' : '_fixed') + '.stl';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   } else if (m.type === 'objBlob') {
     const base = state.fileName.replace(/\.(stl|obj)$/i, '') || 'model';
     const a = document.createElement('a');
     a.href = URL.createObjectURL(m.blob);
-    a.download = base + (m.transformed ? '_xform' : '_repaired') + '.obj';
+    a.download = base + (m.transformed ? '_fixed_xform' : '_fixed') + '.obj';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   } else if (m.type === 'error') {
@@ -1470,7 +1470,11 @@ function exportWithTransform(fmt) {
   const t = readTransform();
   const key = state.showAfter && state.after ? 'after' : 'before';
   const base = state.fileName.replace(/\.(stl|obj)$/i, '') || 'model';
-  const suffix = isIdentity(t) ? '' : '_xform';
+  // 修复件必须带 _fixed 标记（与 Formware 的命名习惯一致），否则下载下来
+  // 与原始文件同名，用户无法分辨哪一个是修复结果。下载“修复前”视图才用
+  // _original；带自定义变换时在视图标记后再加 _xform。
+  const viewTag = key === 'after' ? '_fixed' : '_original';
+  const suffix = isIdentity(t) ? viewTag : `${viewTag}_xform`;
 
   /*
    * 导出用与预览相同的参数（倍率 + 旋转 + 贴地）。

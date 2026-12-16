@@ -469,7 +469,7 @@ function onWorkerMessage(e) {
       if (isIdentity(readTransform())) {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(stl);
-        a.download = base + '_repaired.stl';
+        a.download = base + '_fixed.stl';
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 4000);
       } else {
@@ -490,14 +490,14 @@ function onWorkerMessage(e) {
     const blob = new Blob([m.bytes], { type: 'model/stl' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = base + (m.transformed ? '_xform' : '') + '.stl';
+    a.download = base + (m.transformed ? '_fixed_xform' : '_fixed') + '.stl';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   } else if (m.type === 'objBlob') {
     const base = state.fileName.replace(/\.(stl|obj)$/i, '') || 'model';
     const a = document.createElement('a');
     a.href = URL.createObjectURL(m.blob);
-    a.download = base + (m.transformed ? '_xform' : '_repaired') + '.obj';
+    a.download = base + (m.transformed ? '_fixed_xform' : '_fixed') + '.obj';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   } else if (m.type === 'error') {
@@ -1236,7 +1236,7 @@ function exportWithTransform(fmt) {
   const t = readTransform();
   const key = state.showAfter && state.after ? 'after' : 'before';
   const base = state.fileName.replace(/\.(stl|obj)$/i, '') || 'model';
-  const suffix = isIdentity(t) ? '' : '_xform';
+  const suffix = isIdentity(t) ? '_fixed' : '_fixed_xform';
 
   /*
    * 导出用与预览相同的参数（倍率 + 旋转 + 贴地）。
