@@ -350,7 +350,8 @@ def _load_obj_manual(data: bytes):
 
 
 def load_mesh(data: bytes, filename: str, enforce_limit: bool = True,
-              pre_max_faces: int = 0) -> Tuple[trimesh.Trimesh, str]:
+              pre_max_faces: int = 0,
+              defer_weld: bool = False) -> Tuple[trimesh.Trimesh, str]:
     """返回 (mesh, 格式名)。格式按扩展名优先，内容兜底。
 
     enforce_limit=False 时只看 MAX_LOAD_FACES（预览/诊断可以放宽），
@@ -400,7 +401,11 @@ def load_mesh(data: bytes, filename: str, enforce_limit: bool = True,
         raise RepairError(f"面数 {len(mesh.faces):,} 超过上限 {limit:,}（约 1GB STL），请先减面")
     if not np.isfinite(mesh.vertices).all():
         raise RepairError("网格含 NaN/Inf 顶点坐标，无法处理")
-    # 关键：STL 是三角汤，必须焊接顶点才能得到真实拓扑（否则全被判成孔洞）
+    # 关键：STL 是三角汤，必须焊接顶点才能得到真实拓扑（否则全被判成孔洞）。
+    # 修复入口可以 defer_weld=True，把「用哪个容差焊」交给保形修复管线决定；
+    # 预览/诊断等其它调用仍保持原来的固定容差行为。
+    if defer_weld:
+        return mesh, fmt
     welded = _weld(mesh)
     if len(welded.faces) == 0:
         raise RepairError("焊接顶点后网格为空")
@@ -778,6 +783,9 @@ def _fan_fill_holes(mesh: trimesh.Trimesh, max_edges: int = 100000,
         n = len(loop)
         for i in range(n):
             a, b = loop[i], loop[(i + 1) % n]
+            # 旧管线后面还会走 _fix_normals 统一绕序；这里保持旧行为，
+            # 避免改变 messy 等已能修好的模型的后续 MeshLab/MeshFix 路径。
+            # 新保形管线 smart_repair.py 使用独立且正确反向的补面。
             ta = np.array([a, b, ci])
             # 逐面检查面积，零面积的跳过（留在环里下次处理）
             p0, p1, p2 = verts[a], verts[b], centre
@@ -1643,6 +1651,51 @@ def _strip_degenerate(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trim
     return m
 
 
+def _shape_metrics(mesh: trimesh.Trimesh) -> Dict[str, Any]:
+    """补洞前后用于安全校验的几何指标。"""
+    v = np.asarray(mesh.vertices, dtype=np.float64)
+    f = np.asarray(mesh.faces, dtype=np.int64)
+    if len(f) == 0:
+        return {"area": 0.0, "max_face": 0.0, "ext": np.zeros(3), "faces": 0, "diag2": 0.0}
+    t = v[f]
+    cr = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    ar = 0.5 * np.linalg.norm(cr, axis=1)
+    ext = np.ptp(v, axis=0)
+    return {"area": float(ar.sum()), "max_face": float(ar.max()),
+            "ext": ext, "faces": len(f), "diag2": float(np.dot(ext, ext))}
+
+
+def _shape_safe(base: Dict[str, Any], cand: trimesh.Trimesh) -> Tuple[bool, str]:
+    """候选修复结果是否仍是同一个形状（只防灾难性变形，不做审美判断）。
+
+    实测未命名.stl 的扇形封口第一轮把面积从 120,877 推到 174,245（+44%）、
+    最大面从 341 推到 6,173（18 倍）；继续叠 MeshFix 后只剩 20,424mm²（17%），
+    就是用户看到的抽象三角片。这里把这类候选直接判为不安全并回滚。
+    """
+    m = _shape_metrics(cand)
+    if m["faces"] == 0 or m["area"] <= 0:
+        return False, "候选为空"
+    ar = m["area"] / max(base["area"], 1e-12)
+    if not (0.80 <= ar <= 1.25):
+        return False, f"面积 {base['area']:.1f}→{m['area']:.1f}（{ar:.2f}×）"
+    # 小模型（messy.stl，最大面仅 2.66mm²）重建后出现 600mm² 左右的大面
+    # 属于正常三角化；绝对上限取对角线²的 10%，避免误杀本来能修好的模型。
+    if m["max_face"] > max(base["max_face"] * 25.0,
+                           base["max_face"] + 0.10 * base["diag2"]):
+        return False, f"最大面 {base['max_face']:.2f}→{m['max_face']:.2f}"
+    if m["faces"] < base["faces"] * 0.20:
+        return False, f"面数 {base['faces']:,}→{m['faces']:,}"
+    # 包围盒膨胀超过 25% 说明补面伸到了模型外面。允许「缩短」：
+    # messy.stl 的初始包围盒含离群碎片，MeshFix 清理后从 107×86×96 回到
+    # 真实 55×60×60 的立方体，这是正确的去垃圾，不是变形（面积仍保留 94%）。
+    for i, ax in enumerate("xyz"):
+        if base["ext"][i] > 1e-9:
+            r = float(m["ext"][i] / base["ext"][i])
+            if r > 1.25:
+                return False, f"{ax} 尺寸变化 {r:.3f}×"
+    return True, "ok"
+
+
 def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> trimesh.Trimesh:
     # 先检查再决定是否拷贝。
     #
@@ -1668,31 +1721,37 @@ def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -
         log("网格已封闭，跳过补洞")
         return mesh
 
-    m = mesh.copy()
+    # base_m 始终保持「进入补洞前」的干净形状，任何阶段一旦把面积/最大面/
+    # 包围盒推离它太远就回滚到这里；不再允许坏候选继续喂给下一步。
+    base_m = mesh.copy()
+    base_metrics = _shape_metrics(base_m)
+    m = base_m
     holes_before = _count_edges(m)[0]
     max_edges = int(opts.get("max_hole_edges") or 10000)
+    fan_blocked = False
 
-    # 1) 首选：纯扇形封口（孔心 + 环形三角）。
-    #    实测比 MeshLab close_holes 又快又干净——MeshLab 那一步会在孔内
-    #    生成大量零面积三角形（老虎模型 197 个），反而把水密性搞坏。
-    #    多轮是因为首轮封口后可能暴露新的短边界。
+    # 1) 扇形封口：逐轮检查几何是否仍像原模型。
     for rnd in range(4):
         before = _count_edges(m)[0]
         if before == 0:
             break
         try:
-            m = _fan_fill_holes(m, max_edges=max(max_edges, 100000), log=log)
+            cand = _fan_fill_holes(m, max_edges=max(max_edges, 100000), log=log)
         except Exception as exc:
             log(f"扇形封口跳过：{exc}")
             break
-        if _count_edges(m)[0] >= before:
+        ok, why = _shape_safe(base_metrics, cand)
+        if not ok:
+            log(f"⚠ 扇形封口会把模型撑变形（{why}），整段回滚并禁用后续扇形封口")
+            fan_blocked = True
+            m = base_m
             break
+        if _count_edges(cand)[0] >= before:
+            break
+        m = cand
 
-    # 2) 仍有洞：让 MeshLab 处理「超大洞」（它擅长这个），
-    #    但之后必须清掉它产生的零面积面，再补一轮扇形封口。
+    # 2) MeshLab 补洞：同样必须通过安全阀，且确实减少边界。
     if _count_edges(m)[0] > 0 and HAS_MESHLAB:
-        # 大孔洞（如 1662 边）需要逐步放大 maxholesize，
-        # 否则 MeshLab 只补小洞，剩下的边界仍不闭合。
         for hs in (max_edges, 5000, 20000, 100000):
             if _count_edges(m)[0] == 0:
                 break
@@ -1700,58 +1759,50 @@ def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -
             try:
                 m2 = _ml_filter(m, "meshing_close_holes", maxholesize=hs)
                 now = _count_edges(m2)[0]
-                if now < remaining:
+                ok, why = _shape_safe(base_metrics, m2)
+                if now < remaining and ok:
                     m = m2
-                    log(f"补洞（MeshLab，maxholesize={hs}）："
-                        f"边界 {remaining} → {now}")
+                    log(f"补洞（MeshLab，maxholesize={hs}）：边界 {remaining} → {now}")
+                elif now < remaining and not ok:
+                    log(f"MeshLab 补洞结果变形（{why}），跳过")
                 elif hs >= 100000:
                     log(f"MeshLab 补洞到 {hs} 仍无改善")
             except Exception as exc:
                 log(f"MeshLab 补洞跳过（hs={hs}）：{exc}")
 
-    # 2.5) 兜底：MeshLab 补不全的「小孔洞」强制扇形封口
-    #
-    # MeshLab 的 close_holes 对巨型环（1662 边）只能补一部分：
-    # 实测 1662 → 319 → 283 → 277 就停了，剩余环不是闭合的简单环。
-    #
-    # 但注意：不能用 max_edges=1e9 让它重补巨洞 —— 那会绕过 BIG_HOLE_EDGES
-    # 的保护，重新产生 1662 个针状面（这正是我们要避免的）。
-    # 这里只兜底「小孔洞」（<= BIG_HOLE_EDGES），巨洞留给上层决策。
-    if _count_edges(m)[0] > 0:
+    # 2.5/2.6) 小孔扇形兜底；一旦扇形已被判不安全，不再换阈值重试。
+    if not fan_blocked and _count_edges(m)[0] > 0:
         left = _count_edges(m)[0]
-        if left > 0:
-            try:
-                before = left
-                m = _fan_fill_holes(m, max_edges=BIG_HOLE_EDGES, log=log)
-                now = _count_edges(m)[0]
-                if now < before:
-                    log(f"兜底扇形封口（仅小孔）：边界 {before} → {now}")
-                else:
-                    log(f"兜底扇形封口：{before} 条边界均为大孔，跳过")
-            except Exception as exc:
-                log(f"兜底扇形封口跳过：{exc}")
+        try:
+            cand = _fan_fill_holes(m, max_edges=BIG_HOLE_EDGES, log=log)
+            ok, why = _shape_safe(base_metrics, cand)
+            now = _count_edges(cand)[0]
+            if ok and now < left:
+                m = cand
+                log(f"兜底扇形封口（仅小孔）：边界 {left} → {now}")
+            elif not ok:
+                log(f"兜底扇形封口变形（{why}），跳过")
+            else:
+                log(f"兜底扇形封口：{left} 条边界均为大孔，跳过")
+        except Exception as exc:
+            log(f"兜底扇形封口跳过：{exc}")
 
-    # 2.6) 最后收尾：只剩极少边界边时，强制用小扇形封口
-    #
-    # 实测经常剩下 2-10 条边界边（MeshLab 因非流形边无法处理，
-    # 但它们是小洞，扇形封口完全够用，且不会产生针状面）。
-    if _count_edges(m)[0] > 0:
+    if not fan_blocked and _count_edges(m)[0] > 0:
         left = _count_edges(m)[0]
         if 0 < left <= 64:
             try:
-                before = left
-                m = _fan_fill_holes(m, max_edges=BIG_HOLE_EDGES, log=log)
-                now = _count_edges(m)[0]
-                if now < before:
-                    log(f"收尾封口：边界 {before} → {now}")
+                cand = _fan_fill_holes(m, max_edges=BIG_HOLE_EDGES, log=log)
+                ok, why = _shape_safe(base_metrics, cand)
+                now = _count_edges(cand)[0]
+                if ok and now < left:
+                    m = cand
+                    log(f"收尾封口：边界 {left} → {now}")
+                elif not ok:
+                    log(f"收尾封口变形（{why}），跳过")
             except Exception as exc:
                 log(f"收尾封口跳过：{exc}")
 
-    # 2.7) 极少数残留边界边：删掉涉及的面（向量化）
-    #
-    # 到这一步通常只剩 2-16 条边界边，且不构成闭合环
-    # （扇形封口找不到 loop）。它们多来自退化小碎片，
-    # 删掉相关面对整体几何无影响，但能保证水密。
+    # 2.7) 删极少数含边界边的面：只动拷贝，并检查安全阀。
     if _count_edges(m)[0] > 0:
         left = _count_edges(m)[0]
         if 0 < left <= 32:
@@ -1760,64 +1811,71 @@ def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -
                 if len(bnd) > 0:
                     faces_arr = np.asarray(m.faces, dtype=np.int64)
                     nv = len(m.vertices) + 1
-                    # 边界边编码
                     blo = np.minimum(bnd[:, 0], bnd[:, 1]).astype(np.int64)
                     bhi = np.maximum(bnd[:, 0], bnd[:, 1]).astype(np.int64)
                     bkeys = blo * nv + bhi
-                    # 每个面的三条边编码（全向量化）
                     f0, f1, f2 = faces_arr[:, 0], faces_arr[:, 1], faces_arr[:, 2]
                     e1 = np.minimum(f0, f1) * nv + np.maximum(f0, f1)
                     e2 = np.minimum(f1, f2) * nv + np.maximum(f1, f2)
                     e3 = np.minimum(f2, f0) * nv + np.maximum(f2, f0)
-                    hit = (np.isin(e1, bkeys) | np.isin(e2, bkeys)
-                           | np.isin(e3, bkeys))
+                    hit = (np.isin(e1, bkeys) | np.isin(e2, bkeys) | np.isin(e3, bkeys))
                     removed = int(hit.sum())
                     if 0 < removed < 200:
-                        m.update_faces(~hit)
-                        m.remove_unreferenced_vertices()
-                        log(f"删除 {removed} 个含边界边的面："
-                            f"边界 {left} → {_count_edges(m)[0]}")
+                        m2 = m.copy()
+                        m2.update_faces(~hit)
+                        m2.remove_unreferenced_vertices()
+                        ok, why = _shape_safe(base_metrics, m2)
+                        now = _count_edges(m2)[0]
+                        if ok and now < left:
+                            m = m2
+                            log(f"删除 {removed} 个含边界边的面：边界 {left} → {now}")
+                        else:
+                            log(f"删除残留边界面未通过安全校验（{why}），跳过")
             except Exception as exc:
                 log(f"删除残留边界面跳过：{exc}")
 
-    # 3) trimesh 内置小洞填充
-    #
-    # 注意：m.is_watertight 在 230 万面上要几十秒（内部建全图），
-    # 而 _count_edges 只要 0.4 秒。用边界边数判定即可。
-    # 同时 m.copy() 在 230 万面上约占 1GB，只有确实需要时才拷贝。
+    # 3) trimesh 小洞填充：只接受安全且减少边界的候选。
     if _count_edges(m)[0] > 0:
         try:
             before_e = _count_edges(m)[0]
             m2 = m.copy()
             trimesh.repair.fill_holes(m2)
-            if _count_edges(m2)[0] < before_e:
+            ok, why = _shape_safe(base_metrics, m2)
+            now = _count_edges(m2)[0]
+            if ok and now < before_e:
                 m = m2
-                log("补洞（trimesh 扇面填充）完成")
+                log(f"补洞（trimesh 小洞填充）：边界 {before_e} → {now}")
+            elif now < before_e and not ok:
+                log(f"trimesh 补洞结果变形（{why}），跳过")
             del m2
         except Exception as exc:
             log(f"trimesh 补洞跳过：{exc}")
 
-    # 4) MeshFix 兜底：它很强但极慢（190 万面模型要 9 分钟），
-    #    所以只在前几步都失败、且模型规模可接受时才启用。
+    # 4) MeshFix：如果前面的扇形已经判为不安全，直接在原始干净网格上做
+    #    一次标准 MeshFix，而不是把已经被扇面/退化清坏的网格喂给它。
     remaining = _count_edges(m)[0]
     if remaining and HAS_MESHFIX:
-        if len(m.faces) > MESHFIX_MAX_FACES:
-            log(f"剩余 {remaining} 条边界边；模型 {len(m.faces):,} 面超过 MeshFix 阈值 "
+        mf_src = base_m if fan_blocked else m
+        if len(mf_src.faces) > MESHFIX_MAX_FACES:
+            log(f"剩余 {remaining} 条边界边；模型 {len(mf_src.faces):,} 面超过 MeshFix 阈值 "
                 f"{MESHFIX_MAX_FACES:,}，跳过 MeshFix 以保证响应速度（可勾选体素重建）")
         else:
             try:
+                if fan_blocked:
+                    log("改用未受破坏的原始网格直接调用 MeshFix（避免坏候选叠加）")
                 mf = pymeshfix.MeshFix(
-                    np.asarray(m.vertices, dtype=np.float64),
-                    np.asarray(m.faces, dtype=np.int32))
-                # 注意：不能让它顺手删小壳体——多零件模型会被吞掉。
-                # 壳体清理交给 _remove_small_bodies（受选项控制）。
+                    np.asarray(mf_src.vertices, dtype=np.float64),
+                    np.asarray(mf_src.faces, dtype=np.int32))
                 mf.repair(joincomp=False, remove_smallest_components=False)
                 out = trimesh.Trimesh(
                     np.asarray(mf.points, dtype=np.float64),
                     np.asarray(mf.faces, dtype=np.int64), process=False)
-                if len(out.faces):
+                ok, why = _shape_safe(base_metrics, out)
+                if ok:
                     m = out
-                    log("补洞（MeshFix 重建）完成")
+                    log(f"补洞（MeshFix 直接重建）完成：{len(out.faces):,} 面")
+                else:
+                    log(f"⚠ MeshFix 重建结果会把模型毁形（{why}），拒绝采用并保留原网格")
             except Exception as exc:
                 log(f"MeshFix 补洞跳过：{exc}")
     log(f"补洞结束：边界边 {holes_before} → {_count_edges(m)[0]}")
@@ -2368,8 +2426,36 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         _pre_cap = 0
     with open(path, "rb") as f:
         _raw = f.read()
-    mesh, fmt = load_mesh(_raw, filename, pre_max_faces=_pre_cap)
+    mesh, fmt = load_mesh(_raw, filename, pre_max_faces=_pre_cap, defer_weld=True)
     del _raw
+    # 先走保形管线（与浏览器本地模式同一套语义）。它只接受「水密、无非流形、
+    # 绕序一致、面积/包围盒没有爆炸」的结果；失败则回退到旧管线 + 安全阀。
+    _smart_mesh = None
+    _smart_input_faces = -1
+    _can_smart = (
+        len(mesh.faces) <= 400_000
+        and not mesh.metadata.get("pre_decimated_from")
+        and not opts.get("voxel_remesh")
+        and not int(opts.get("smooth_iters") or 0)
+        and not int(opts.get("decimate_to") or 0)
+        and opts.get("fill_holes", True)
+        and opts.get("merge_vertices", True)
+    )
+    if _can_smart:
+        try:
+            from smart_repair import try_smart_repair
+            _smart = try_smart_repair(mesh, log)
+        except Exception as _sexc:
+            log(f"保形修复模块异常，回退旧管线：{type(_sexc).__name__}: {_sexc}")
+            _smart = None
+        if _smart is not None:
+            mesh = _smart["before"]
+            _smart_mesh = _smart["mesh"]
+            _smart_input_faces = len(mesh.faces)
+        else:
+            mesh = _weld(mesh)
+    else:
+        mesh = _weld(mesh)
     if mesh.metadata.get("pre_decimated_from"):
         log(f"载入前预抽稀：{mesh.metadata['pre_decimated_from']:,} → "
             f"{len(mesh.faces):,} 面（每 {mesh.metadata['pre_step']} 面取 1，"
@@ -2449,6 +2535,11 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         except Exception as exc:
             raise RepairError(f"模型 {original_faces:,} 面过大且自动减面失败：{exc}")
 
+    # 减面/自动预算改动了保形管线的输入拓扑时，不能直接采用旧的保形输出。
+    if _smart_mesh is not None and len(mesh.faces) != _smart_input_faces:
+        log("保形修复结果与减面后的网格不一致，回退旧管线")
+        _smart_mesh = None
+
     # ---- 减面后的拓扑状况（仅记录，不做删面修复）----
     #
     # 实测结论：
@@ -2525,50 +2616,56 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     # 关键是每次「m 被覆盖」之后，旧对象要立刻回收。
     import gc as _gc
 
-    _prev = mesh
-    m = _cleanup(mesh, opts, log)
-    del _prev
-    _gc.collect()
+    if _smart_mesh is not None:
+        # 保形管线已经完成补洞/绕序/碎片清理；不要再让旧的扇形封口或
+        # _strip_degenerate 碰它（会重新撕开细长支撑面）。
+        m = _smart_mesh
+        closed_after_normals = False
+    else:
+        _prev = mesh
+        m = _cleanup(mesh, opts, log)
+        del _prev
+        _gc.collect()
 
-    step(30, "补洞")
-    _prev = m
-    m = _fill_holes(m, opts, log)
-    del _prev
-    _gc.collect()
+        step(30, "补洞")
+        _prev = m
+        m = _fill_holes(m, opts, log)
+        del _prev
+        _gc.collect()
 
-    step(50, "修复法向")
-    _prev = m
-    m = _fix_normals(m, log)
-    del _prev
-    _gc.collect()
-
-    step(62, "清理碎片壳体")
-    _prev = m
-    m = _remove_small_bodies(m, opts, log)
-    del _prev
-    _gc.collect()
-    step(68, "清理封口产生的退化面")
-    # 收尾：清退化面 → 若因此露出小缺口就再封口，最多 3 轮
-    closed_after_normals = False
-    for _ in range(3):
-        m = _strip_degenerate(m, log)
-        if m.is_watertight or _count_edges(m)[0] == 0:
-            break
-        if not opts.get("fill_holes", True):
-            break
-        try:
-            m = _fan_fill_holes(m, max_edges=max(int(opts.get("max_hole_edges") or 10000), 100000), log=log)
-            closed_after_normals = True
-        except Exception as exc:
-            log(f"收尾补洞跳过：{exc}")
-            break
-    m = _strip_degenerate(m, log)
-
-    # 收尾补洞生成的新面绕序是随手定的，必须再修一次法向，
-    # 否则「法向一致」会在最后一步被破坏（实测 True → False）。
-    if closed_after_normals:
-        step(70, "复修法向")
+        step(50, "修复法向")
+        _prev = m
         m = _fix_normals(m, log)
+        del _prev
+        _gc.collect()
+
+        step(62, "清理碎片壳体")
+        _prev = m
+        m = _remove_small_bodies(m, opts, log)
+        del _prev
+        _gc.collect()
+        step(68, "清理封口产生的退化面")
+        # 收尾：清退化面 → 若因此露出小缺口就再封口，最多 3 轮
+        closed_after_normals = False
+        for _ in range(3):
+            m = _strip_degenerate(m, log)
+            if m.is_watertight or _count_edges(m)[0] == 0:
+                break
+            if not opts.get("fill_holes", True):
+                break
+            try:
+                m = _fan_fill_holes(m, max_edges=max(int(opts.get("max_hole_edges") or 10000), 100000), log=log)
+                closed_after_normals = True
+            except Exception as exc:
+                log(f"收尾补洞跳过：{exc}")
+                break
+        m = _strip_degenerate(m, log)
+
+        # 收尾补洞生成的新面绕序是随手定的，必须再修一次法向，
+        # 否则「法向一致」会在最后一步被破坏（实测 True → False）。
+        if closed_after_normals:
+            step(70, "复修法向")
+            m = _fix_normals(m, log)
 
     # 碎裂几何诊断：只诊断、只提示，**不自动重建**。
     #

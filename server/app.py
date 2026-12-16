@@ -47,7 +47,7 @@ DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))
 #   REPAIR_ALGO_VERSION —— 修复算法版本（改补洞/法向/清理逻辑时 +1）
 # 两者任一变，旧缓存自动作废。
 GEO_CACHE_VERSION = "v4"   # v4: 预览面数 200万→32万，旧缓存作废
-REPAIR_ALGO_VERSION = "r4"   # r4: 减面改为用户优先 + 向量化法向/焊接，旧结果全部作废
+REPAIR_ALGO_VERSION = "r5"   # r5: 保形修复 + 补洞安全阀 + 结果下载不再二次粗焊，旧结果全部作废
 # 子进程（spawn）需要同样的版本号来命名 geometry_after 缓存
 os.environ.setdefault("STLREPAIR_CACHE_VERSION", GEO_CACHE_VERSION)
 os.environ.setdefault("STLREPAIR_ALGO_VERSION", REPAIR_ALGO_VERSION)
@@ -876,7 +876,21 @@ def _cached_mesh(job_id: str, which: str, path: Path) -> "mr.trimesh.Trimesh":
                                           process=False)
         except Exception:
             pass
-    mesh, _ = mr.load_mesh(path.read_bytes(), path.name)
+    if which == "after":
+        # 修复结果已经由保形管线焊好。这里若再走默认粗焊（diagonal×1.2e-4），
+        # 会把细长支撑面再次压扁：实测 144,602 面被压成 142,960 面并冒出
+        # 5 条假非流形边，预览和服务器模式导出都会跟着坏。只做同坐标精确合并。
+        raw, _ = mr.load_mesh(path.read_bytes(), path.name, defer_weld=True)
+        try:
+            from smart_repair import _weld_at
+            vv, ff, _, _ = _weld_at(
+                np.asarray(raw.vertices, dtype=np.float64),
+                np.asarray(raw.faces, dtype=np.int64), 1e-7)
+            mesh = mr.trimesh.Trimesh(vertices=vv, faces=ff, process=False)
+        except Exception:
+            mesh = raw
+    else:
+        mesh, _ = mr.load_mesh(path.read_bytes(), path.name)
     try:
         np.savez(npz, v=np.asarray(mesh.vertices, dtype=np.float64),
                  f=np.asarray(mesh.faces, dtype=np.int32))
