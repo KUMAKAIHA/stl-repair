@@ -516,10 +516,13 @@ def repair(job_id: str, options: str = Form("{}")):
         _budget = _runner.mem_budget_gb - _runner._main_proc_gb()
         _need = task_runner.estimate_peak_gb(int(meta.get("size") or 0),
                                              faces, _dec)
-        if _need > _budget and faces > 0:
+        # 留 8% 安全余量：估算值等于可用值时仍然会失败
+        # （主进程在任务执行期间还会涨，实测 1.3GB → 1.5GB）
+        _safe_budget = _budget * 0.92
+        if _need > _safe_budget and faces > 0:
             # 按预算反推可处理面数（系数与 task_runner 内部保持一致）
-            _coef = 2.8e-6
-            _safe = int(max(0.0, _budget - 0.18) / _coef)
+            _coef = task_runner.MEM_GB_PER_FACE
+            _safe = int(max(0.0, _safe_budget - 0.18) / _coef)
             _safe = max(50_000, min(_safe, faces))
             if _dec <= 0 or _dec > _safe:
                 _dec = _safe

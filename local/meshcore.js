@@ -316,14 +316,12 @@ export function weld(mesh, eps) {
   const nv = verts.length / 3 | 0;
   if (nv === 0) return { mesh: emptyMesh(), merged: 0, dropped: 0 };
   let e = eps;
+  let auto = false;
   if (!(e > 0)) {
-    const diag = diagonal(mesh) || 1;
-    // 焊接容差：对角线 × 1.2e-4。
-    // 早先用 digits = ceil(-log10(diag*1e-5))，老虎躺2（对角 249.8mm）算出来
-    // eps=0.001mm，而裂缝两侧实际相距 0.0015mm —— 差 0.0005mm 没焊上，
-    // 一条 597mm 长的裂缝被当成 1776 边"孔洞"，扇形补洞补出 7153mm² 大扇面。
-    // 换成绝对容差后同一模型 728 个残余环总面积只有 15mm²。
-    e = Math.max(diag * 1.2e-4, 1e-6);
+    // 同一次修复里 parse 已经自适应焊过，repair 再调用时不要重复换容差。
+    if (mesh.__weldDone) return { mesh, merged: 0, dropped: 0 };
+    e = chooseWeldEps(mesh);
+    auto = true;
   }
   const inv = 1 / e;
 
@@ -365,11 +363,45 @@ export function weld(mesh, eps) {
     if (a === b || b === c || a === c) continue;
     outF[fn] = a; outF[fn + 1] = b; outF[fn + 2] = c; fn += 3;
   }
+  const outMesh = { verts: outV.slice(0, nn * 3), faces: outF.slice(0, fn) };
+  if (auto) {
+    // 不参与 structured clone / 导出，只在同一次本地修复的对象上留标记。
+    try { Object.defineProperty(outMesh, '__weldDone', { value: true, enumerable: false }); } catch { }
+  }
   return {
-    mesh: { verts: outV.slice(0, nn * 3), faces: outF.slice(0, fn) },
+    mesh: outMesh,
     merged: nv - nn,
     dropped: (faces.length - fn) / 3,
   };
+}
+
+/**
+ * 自适应焊接容差。
+ *
+ * 固定用「对角线 × 1.2e-4」对三角汤很有效，但 Rhino 等已经共享顶点的
+ * 模型会被过度合并：0.08mm 的容差把正常的小三角压成退化面，产生一批
+ * 4 面共享边的假非流形。这里在几个候选容差里按「残余边界 + 12×非流形
+ * 边 + 0.05×被吞掉的面」选最干净的一个；对原本只能靠粗焊才能减少裂缝
+ * 的模型（如未命名.stl），默认容差仍会胜出。
+ */
+function chooseWeldEps(mesh) {
+  const diag = diagonal(mesh) || 1;
+  const def = Math.max(diag * 1.2e-4, 1e-6);
+  const nf0 = mesh.faces.length / 3 | 0;
+  if (nf0 > 800000) return def;       // 超大模型不重复试焊，避免解析变慢
+  const exact = Math.min(1e-4, def * 0.01);
+  const cands = [exact, def * 0.01, def * 0.03, def * 0.1, def * 0.35, def];
+  let bestE = def, bestScore = Infinity;
+  const seen = [];
+  for (const e of cands) {
+    if (seen.some(x => Math.abs(x - e) <= 1e-12 * Math.max(x, e))) continue;
+    seen.push(e);
+    const w = weld(mesh, e);
+    const es = edgeStats(w.mesh);
+    const score = es.boundaryCount + 12 * es.nonmanifoldCount + 0.05 * w.dropped;
+    if (score < bestScore) { bestScore = score; bestE = e; }
+  }
+  return bestE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -380,7 +412,9 @@ export function removeDegenerate(mesh) {
   const { verts, faces } = mesh;
   const nf = faces.length / 3 | 0;
   const diag = diagonal(mesh);
-  const eps = Math.max(diag * diag * 1e-12, 1e-20);
+  // 只删真正的零面积面。细长但非零的三角面是封闭裂缝的一部分：
+  // 用 diag²×1e-12 当阈值会把它们删掉并重新撕开边界（Rhino 模型上实测 +21 条边界）。
+  const eps = Math.max(diag * diag * 1e-20, 1e-24);
   const keep = new Uint8Array(nf);
   let kept = 0;
   for (let f = 0; f < nf; f++) {
@@ -492,7 +526,7 @@ export function faceComponents(mesh) {
   return { labels, count };
 }
 
-export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio = 0.001 } = {}) {
+export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio = 0.001, removePlanar = false } = {}) {
   const { labels, count } = faceComponents(mesh);
   if (count <= 1) return { mesh, removed: 0, kept: count };
   const sizes = new Uint32Array(count);
@@ -508,6 +542,35 @@ export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio =
   } else {
     const thr = Math.max(1, Math.floor(maxSize * minFaceRatio));
     for (let i = 0; i < count; i++) if (sizes[i] >= thr) keepComp[i] = 1;
+    if (removePlanar) {
+      /*
+       * 零厚度平面残片：Rhino 导出里可能带一块独立、完全压扁的二维草图
+       * （本模型 1466 面 / 2203mm²，y 方向厚度恰好为 0）。它既不是可打印
+       * 实体，也会被补洞逻辑当成一个真实大孔封成双面壳。只删「面数占比
+       * 小于 5% 且最小包围盒方向厚度 ≤ 对角线×1e-5」的独立分量，正常
+       * 薄壁件（有非零厚度）不会命中。
+       */
+      const diag = diagonal(mesh);
+      const { verts, faces } = mesh;
+      const mn = new Float64Array(count * 3).fill(Infinity);
+      const mx = new Float64Array(count * 3).fill(-Infinity);
+      for (let f = 0; f < labels.length; f++) {
+        const c = labels[f];
+        for (let k = 0; k < 3; k++) {
+          const a = faces[f * 3 + k] * 3;
+          for (let j = 0; j < 3; j++) {
+            const x = verts[a + j];
+            if (x < mn[c * 3 + j]) mn[c * 3 + j] = x;
+            if (x > mx[c * 3 + j]) mx[c * 3 + j] = x;
+          }
+        }
+      }
+      for (let i = 0; i < count; i++) {
+        if (!keepComp[i] || sizes[i] >= maxSize * 0.05) continue;
+        const dx = mx[i * 3] - mn[i * 3], dy = mx[i * 3 + 1] - mn[i * 3 + 1], dz = mx[i * 3 + 2] - mn[i * 3 + 2];
+        if (Math.min(dx, dy, dz) <= diag * 1e-5) keepComp[i] = 0;
+      }
+    }
   }
   let keepCount = 0;
   for (let i = 0; i < count; i++) if (keepComp[i]) keepCount++;
@@ -642,6 +705,74 @@ export function triangulateLoop(loop, verts) {
   return out;
 }
 
+/**
+ * 缝合「零面积裂口」（slit）而不是给它盖帽子。
+ *
+ * 边界环的 Newell 面积相对于周长² 极小，说明它不是真正的孔，而是
+ * 两个面本应沿同一条边贴合、但用了两份相距不到 0.001mm 的重复顶点。
+ * 直接扇形补洞会生成放射状细条、甚至留下新的边界；正确做法是只在
+ * 这个退化环内部把近重合的边界顶点并成一个，让成对的边界边自然抵消。
+ *
+ * 真实孔洞（面积/周长² 明显更大）完全不参与合并，因此不会误伤它们。
+ */
+export function stitchSlitLoops(mesh, opts = {}) {
+  const loops = boundaryLoops(mesh);
+  if (loops.length === 0) return { mesh, snapped: 0, droppedFaces: 0, loops: 0 };
+  const { verts, faces } = mesh;
+  const nv = verts.length / 3 | 0;
+  const diag = diagonal(mesh) || 1;
+  const tol = opts.tol > 0 ? opts.tol : Math.max(diag * 3e-6, 1e-7);
+  const parent = new Int32Array(nv).fill(-1);
+  const find = (x) => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    while (parent[x] !== r) { const nx = parent[x]; parent[x] = r; x = nx; }
+    return r;
+  };
+  let degenLoops = 0, snapped = 0;
+  for (const lp of loops) {
+    const n = lp.length;
+    if (n < 3) continue;
+    let nx = 0, ny = 0, nz = 0, per = 0;
+    for (let i = 0; i < n; i++) {
+      const a = lp[i] * 3, b = lp[(i + 1) % n] * 3;
+      const ax = verts[a], ay = verts[a + 1], az = verts[a + 2];
+      const bx = verts[b], by = verts[b + 1], bz = verts[b + 2];
+      nx += (ay - by) * (az + bz);
+      ny += (az - bz) * (ax + bx);
+      nz += (ax - bx) * (ay + by);
+      per += Math.hypot(bx - ax, by - ay, bz - az);
+    }
+    const area = 0.5 * Math.hypot(nx, ny, nz);
+    if (area > 1e-3 * per * per) continue;
+    degenLoops++;
+    for (let i = 0; i < n; i++) if (parent[lp[i]] < 0) parent[lp[i]] = lp[i];
+    // 退化裂口环通常只有 4~14 个顶点；加保护防止异常超长环拖慢主线程。
+    if (n > 512) continue;
+    for (let i = 0; i < n; i++) {
+      const a = lp[i], ai = a * 3;
+      for (let j = i + 1; j < n; j++) {
+        const b = lp[j], bi = b * 3;
+        const dx = verts[ai] - verts[bi], dy = verts[ai + 1] - verts[bi + 1], dz = verts[ai + 2] - verts[bi + 2];
+        if (dx * dx + dy * dy + dz * dz > tol * tol) continue;
+        const ra = find(a), rb = find(b);
+        if (ra !== rb) { parent[Math.max(ra, rb)] = Math.min(ra, rb); snapped++; }
+      }
+    }
+  }
+  if (snapped === 0) return { mesh, snapped: 0, droppedFaces: 0, loops: degenLoops };
+  const remap = (x) => parent[x] < 0 ? x : find(x);
+  const outF = new Uint32Array(faces.length);
+  let fn = 0;
+  for (let f = 0; f < faces.length; f += 3) {
+    const a = remap(faces[f]), b = remap(faces[f + 1]), c = remap(faces[f + 2]);
+    if (a === b || b === c || a === c) continue;
+    outF[fn] = a; outF[fn + 1] = b; outF[fn + 2] = c; fn += 3;
+  }
+  const out = compactVertices({ verts, faces: outF.slice(0, fn) });
+  return { mesh: out, snapped, droppedFaces: (faces.length - fn) / 3, loops: degenLoops };
+}
+
 export function fillHoles(mesh, opts = {}) {
   const maxEdges = opts.maxEdges || 100000;
   const before = edgeStats(mesh);
@@ -690,7 +821,9 @@ export function fillHoles(mesh, opts = {}) {
       const tris = triangulateLoop(loop, verts);
       if (tris) {
         newVerts.length -= 3;        // 收回上面预压的孔心（耳切不需要）
-        for (const t of tris) newFaces.push(t[0], t[1], t[2]);
+        // 边界环沿原有面的绕向排列；补面必须反向走同一条边，否则新面
+        // 和旧面同向，闭合后整体有符号体积会错掉（本模型实测从 40 万跌到 4 万）。
+        for (const t of tris) newFaces.push(t[0], t[2], t[1]);
         filled++;
         continue;
       }
@@ -701,7 +834,7 @@ export function fillHoles(mesh, opts = {}) {
       const pa = a * 3, pb = b * 3;
       if (triArea(verts[pa], verts[pa + 1], verts[pa + 2],
         verts[pb], verts[pb + 1], verts[pb + 2], cx, cy, cz) > areaEps) {
-        newFaces.push(a, b, ci);
+        newFaces.push(b, a, ci);
       }
     }
     filled++;
@@ -731,7 +864,8 @@ export function fillHoles(mesh, opts = {}) {
   // 安全校验：补完边界边必须变少，否则回滚
   const after = edgeStats(result);
   if (after.boundaryCount > before.boundaryCount ||
-      after.nonmanifoldCount > before.nonmanifoldCount + 2) {
+      after.nonmanifoldCount > before.nonmanifoldCount + 2 ||
+      area(result) > area(mesh) * 1.25 + 1) {
     return { mesh, filled: 0, pinholes: 0, skipped, rolledBack: true };
   }
   return { mesh: result, filled, pinholes, skipped };
@@ -759,9 +893,16 @@ export function fixNormals(mesh) {
   const outF = Uint32Array.from(faces);
   let flippedFaces = 0;
   let flippedComps = 0;
-  for (let i = 0; i < count; i++) if (vols[i] < 0) flippedComps++;
+  /*
+   * 只有整张网格封闭（每条边恰好 2 个面）时，有符号体积才可靠。
+   * 开放壳体没有内外之分，按体积把负值分量整块翻面会凭空改变外观/统计；
+   * 新模型里那块负体积的零厚度残片就是这样被翻成“正体积”的。
+   */
+  const es = edgeStats(mesh);
+  const closed = es.boundaryCount === 0 && es.nonmanifoldCount === 0;
+  if (closed) for (let i = 0; i < count; i++) if (vols[i] < 0) flippedComps++;
   for (let f = 0; f < nf; f++) {
-    if (vols[labels[f]] < 0) {
+    if (closed && vols[labels[f]] < 0) {
       const t = outF[f * 3 + 1];
       outF[f * 3 + 1] = outF[f * 3 + 2];
       outF[f * 3 + 2] = t;
@@ -879,6 +1020,10 @@ export function reorientCoherently(mesh) {
         const s = segStartOf[anchor];
         let e = s;
         while (e < m && eLo[order[e]] === lo && eHi[order[e]] === hi) e++;
+        // 非流形边（3 个及以上面共享）没有唯一的“另一侧”。跨过它传播
+        // 会把同一片曲面随机翻反：Rhino 模型 27 条非流形边导致 3687 个面
+        // 被翻，并制造 142 条同向的普通边。这里只沿恰好 2 个面的边传播。
+        if (e - s !== 2) continue;
         for (let q = s; q < e; q++) {
           const fi = order[q];
           const g = eFace[fi];
@@ -948,7 +1093,9 @@ export function diagnose(mesh) {
   const holes = es.boundaryCount > 0 ? boundaryLoops(mesh).length : 0;
   const { count: bodies } = faceComponents(mesh);
 
-  const eps = Math.max(diag * diag * 1e-12, 1e-20);
+  // 诊断口径只把数值意义上的零面积（浮点噪声）记为退化；保留的细长
+  // 支撑面面积虽小但非零，是封闭壳体的合法组成部分，不再误报为缺陷。
+  const eps = Math.max(diag * diag * 1e-18, 1e-22);
   let degen = 0;
   const { verts, faces } = mesh;
   for (let f = 0; f < nf; f++) {

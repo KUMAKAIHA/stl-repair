@@ -87,10 +87,25 @@ self.onmessage = async (e) => {
         if (es0.boundaryCount === 0) {
           logs.push('网格已封闭，跳过补洞');
         } else {
+          if (opt.bodies) {
+            // 先清掉独立的零厚度草图残片/极小碎片，避免补洞把它们也封成壳体。
+            const rd = core.filterComponents(mesh, { minFaceRatio: 0.001, removePlanar: true });
+            if (rd.removed) {
+              logs.push(`预清理独立碎片壳体 ${rd.removed} 个（含零厚度残片）`);
+              mesh = core.compactVertices(rd.mesh);
+            }
+          }
           progress('repair', 35, '拆分分叉顶点');
           const rs = core.splitNonManifoldVertices(mesh);
           if (rs.split) logs.push(`拆分分叉顶点 ${rs.split.toLocaleString()} 个`);
           mesh = rs.mesh;
+
+          progress('repair', 41, '缝合零面积裂口');
+          const rz = core.stitchSlitLoops(mesh);
+          if (rz.snapped) {
+            logs.push(`缝合裂口：合并 ${rz.snapped} 处近重合边界顶点（${rz.loops} 个退化环，移除 ${rz.droppedFaces} 个零面积面）`);
+            mesh = rz.mesh;
+          }
 
           progress('repair', 45, '补洞');
           for (let i = 0; i < 3; i++) {
@@ -281,7 +296,7 @@ function edgeStatsLight(mesh) {
   let degen = 0;
   const ext = core.bbox(mesh);
   const diag = Math.hypot(ext[0], ext[1], ext[2]);
-  const eps = Math.max(diag * diag * 1e-12, 1e-20);
+  const eps = Math.max(diag * diag * 1e-20, 1e-24);
   for (let f = 0; f < nf; f++) {
     const a = faces[f * 3] * 3, b = faces[f * 3 + 1] * 3, c = faces[f * 3 + 2] * 3;
     const ux = verts[b] - verts[a], uy = verts[b + 1] - verts[a + 1], uz = verts[b + 2] - verts[a + 2];

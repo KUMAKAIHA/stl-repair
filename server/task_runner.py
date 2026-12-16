@@ -26,6 +26,10 @@ DEFAULT_WORKERS = max(1, int(os.environ.get("STLREPAIR_WORKERS", "3")))
 MAX_QUEUE = max(0, int(os.environ.get("STLREPAIR_MAX_QUEUE", "40")))
 MEM_BUDGET_GB = float(os.environ.get("STLREPAIR_MEM_BUDGET_GB", "10"))
 MEM_RESERVE_GB = float(os.environ.get("STLREPAIR_MEM_RESERVE_GB", "3.5"))
+
+# 每面内存系数（GB/面）。2026-12-10 实测 222 万面峰值 5.8GB 重新标定。
+# 模块级常量：submit() 报错信息里也要用它算「建议减到多少面」。
+MEM_GB_PER_FACE = 2.8e-6
 # 单个子进程的地址空间上限。204/208 这类小内存机器必须调低，
 # 否则 RLIMIT_AS 设得比物理内存还大，进程会在 OOM 前被内核杀掉，
 # 报错信息还显示成 MemoryError（看不出真正原因）。
@@ -85,9 +89,7 @@ def estimate_peak_gb(input_bytes: int, faces: int = 0,
     # 历史：早先 OOM 时调到 8e-6（268 万面估 21.7GB），
     # 导致任务排不上队、或被砍到 62 万面。那次 OOM 的真因是
     # _weld/_fix_normals 实现低效，向量化后峰值已降到 3.87GB。
-    # 每面内存系数（GB/面）。2026-12-10 实测 222 万面峰值 5.8GB 重新标定
-    # （旧值 1.45e-6 只反映单步峰值，忽略跨阶段对象堆积，导致误放行后 OOM）
-    MEM_GB_PER_FACE = 2.8e-6
+    # 系数见模块级 MEM_GB_PER_FACE
 
     # 关键：repair() 内部会自动减面，调度器不该按「原始面数」估内存。
     # 按原始面数估 268 万面会远超预算，任务永远排不上。
@@ -416,7 +418,7 @@ class TaskRunner:
         # 现在：若估算值本身就超过可用余量，直接告诉调用方「需要减面」，
         # 由 app.py 转成明确提示，而不是静默排队。
         main_use = self._main_proc_gb()
-        usable = max(0.5, self.mem_budget_gb - main_use)
+        usable = max(0.5, self.mem_budget_gb - main_use) * 0.92
         if mem_gb > usable:
             raise RuntimeError(
                 f"内存不足：本模型估算需要 {mem_gb:.1f}GB，"

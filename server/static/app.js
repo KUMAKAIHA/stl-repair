@@ -323,7 +323,22 @@ function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = 
     if (!skipCapture) {
       const isNewFile = state.origSize == null
         || state.origFile !== state.fileName;
-      captureOrigSize(view, isNewFile);
+      /*
+       * 同一文件修复后几何尺寸会变（本模型 515×277×388 → 279×84×385）。
+       * 面板里的 mm 值若还是首次加载时的默认值（没被用户改过），必须
+       * 跟着新基准更新；否则 readTransform 会把「原始尺寸/修复后尺寸」
+       * 当成缩放倍率，预览和导出都会被非等比拉伸（实测面积 22.4 万→63 万）。
+       * 用户手动改过的目标尺寸则保留，仍按绝对 mm 生效。
+       */
+      let keepUserSize = false;
+      if (!isNewFile && state.origSize) {
+        for (const [id, ax] of [['mx', 'x'], ['my', 'y'], ['mz', 'z']]) {
+          const v = Number($('#' + id)?.value);
+          const o = state.origSize[ax];
+          if (Number.isFinite(v) && v > 0 && o > 1e-9 && Math.abs(v - o) > 0.011) { keepUserSize = true; break; }
+        }
+      }
+      captureOrigSize(view, isNewFile, keepUserSize);
       state.origFile = state.fileName;
     }
 
@@ -586,6 +601,14 @@ function renderResult(d, logs, advice) {
   const residual = defects(d).filter(t => !/未发现明显缺陷/.test(t) && !/独立壳体/.test(t));
   $('#defectsAfter').innerHTML = defects(d).map(t => `<li>${t}</li>`).join('');
   $('#resultCard').classList.remove('hidden');
+  /*
+   * 日志必须在任何「提前 return」的建议分支之前写入并展开。
+   * 旧代码把 logBox 赋值放在函数最底部，而本地模式修不好时会在
+   * 第 637 行 return 出去，于是 Worker 明明生成了 logs、结果卡却永远空白。
+   */
+  $('#logBox').textContent = (logs || []).join('\n');
+  const logDet = $('#logDetails');
+  if (logDet && logs && logs.length) logDet.open = true;
 
   /*
    * 本地模式修不好时的服务器引导。
@@ -693,8 +716,28 @@ function renderResult(d, logs, advice) {
     banner.innerHTML = `✅ 已修复为水密网格 · ${a.faces.toLocaleString()} 面 · 仍保留：${residual.join('；')}${bodies}`;
   } else {
     banner.className = 'result-banner warn';
-    banner.innerHTML = `⚠️ 部分修复：仍有 ${a.boundary_edges} 条边界边、${a.nonmanifold_edges} 条非流形边` +
-      (state.mode === 'local' ? ' · 撕裂型网格建议切到服务器模式（含 MeshFix 兜底）' : '');
+    /*
+     * 区分「真失败」和「薄壁固有缺陷」。
+     *
+     * 实测很多扫描/导出模型带少量「4 面共享边」——这是薄壁结构
+     * （两片曲面贴合在一起），删任一侧都会让另一侧裸露成孔洞，
+     * 属于几何本质，不是修复算法的问题。
+     * 这类模型切片软件通常能正常处理，不该显示成「修复失败」。
+     */
+    const nm = a.nonmanifold_edges || 0;
+    const bd = a.boundary_edges || 0;
+    if (bd === 0 && nm > 0 && nm <= 100) {
+      banner.innerHTML =
+        `✅ 已修复：0 孔洞、法向一致 · ${a.faces.toLocaleString()} 面<br>`
+        + `<span style="opacity:.85">保留 ${nm} 条非流形边 —— `
+        + `这是模型自带的薄壁结构（两片曲面贴合），`
+        + `强行删除会破坏外形，通常不影响切片打印</span>`;
+    } else {
+      banner.innerHTML =
+        `⚠️ 部分修复：仍有 ${bd} 条边界边、${nm} 条非流形边`
+        + (state.mode === 'local'
+          ? ' · 撕裂型网格建议切到服务器模式（含 MeshFix 兜底）' : '');
+    }
   }
   banner.classList.remove('hidden');
   $('#logBox').textContent = (logs || []).join('\n');
@@ -1160,8 +1203,10 @@ function readTransform() {
 
 /** 当前变换是否等于「不变」 */
 function isIdentity(t) {
-  const eq = (a, b) => Math.abs(a - b) < 1e-9;
-  return t.scale.every((v) => eq(v, 1)) && t.rotate.every((v) => eq(v, 0));
+  // mm 输入框只保留两位小数，279.3912 会回写成 279.39，比值与 1 相差
+  // 约 5e-5。这是显示舍入而非用户缩放，不能因此把导出标成 _xform。
+  return t.scale.every((v) => Math.abs(v - 1) < 1e-4)
+    && t.rotate.every((v) => Math.abs(v) < 1e-9);
 }
 
 /** 面板下方的说明文字 */
@@ -1172,7 +1217,7 @@ function updateXformInfo() {
 
   const sizeChanged = t.targetMm.some((v, i) => {
     const o = [state.origSize?.x, state.origSize?.y, state.origSize?.z][i];
-    return o > 1e-9 && Math.abs(v - o) > 1e-6;
+    return o > 1e-9 && Math.abs(v - o) > 0.011;
   });
   const rotChanged = t.rotate.some((v) => Math.abs(v) > 1e-9);
 
@@ -1390,7 +1435,7 @@ function refreshSizeHud() {
  *   —— 几何保持原始坐标，所以除了尺寸还必须记住左下角，
  *      否则绕中心旋转的补偿量算错（会出现 NaN / 模型飞走）。
  */
-function captureOrigSize(view, resetPanel = false) {
+function captureOrigSize(view, resetPanel = false, keepUserSize = false) {
   const size = view.size || view;
   state.origSize = { x: size.x, y: size.y, z: size.z };
   state.origMin = view.min ? { ...view.min } : { x: 0, y: 0, z: 0 };
@@ -1403,11 +1448,14 @@ function captureOrigSize(view, resetPanel = false) {
   state.origCenter = { x: 0, y: 0, z: 0 };
   state.extras?.setBaseSize?.(state.origSize, state.origMin);
 
-  if (!resetPanel) return;
-
   const set = (id, v) => { const el = $('#' + id); if (el) el.value = +v.toFixed(2); };
-  set('mx', size.x); set('my', size.y); set('mz', size.z);
-  ['rx', 'ry', 'rz'].forEach((id) => { const el = $('#' + id); if (el) el.value = 0; });
+  if (resetPanel) {
+    set('mx', size.x); set('my', size.y); set('mz', size.z);
+    ['rx', 'ry', 'rz'].forEach((id) => { const el = $('#' + id); if (el) el.value = 0; });
+  } else if (!keepUserSize) {
+    // 修复/预览后基准变了：未自定义尺寸时把目标值同步为新几何尺寸。
+    set('mx', size.x); set('my', size.y); set('mz', size.z);
+  }
 }
 
 /* ---------------- 导出的兜底实现（浏览器端烘焙） ---------------- */

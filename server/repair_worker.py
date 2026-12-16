@@ -167,22 +167,32 @@ def run_repair_task(job_id: str, path: str, filename: str,
 
     # 任务结束统一回收：result 里带着 STL/OBJ 的完整字节（222 万面约 130MB），
     # 不释放的话 worker 会一直占着，累积到容器 OOM。
+    #
+    # 注意顺序：必须先把需要的字段取出来，再 clear()。
+    # 之前把 clear() 写在 out.update() 之前，导致 result["after"] 抛 KeyError。
+    _keep_after = result["after"]
+    _keep_defects = result["defects_after"]
+    _keep_logs = result["logs"]
+    _keep_elapsed = result["elapsed"]
+    _keep_fixed = result["fixed"]
+    _keep_advice = result.get("advice")
     try:
         import gc as _gc2
         result.clear()
+        del result
         _gc2.collect()
     except Exception:
         pass
 
     out.update({
         "ok": True,
-        "after": result["after"],
-        "defects_after": result["defects_after"],
-        "logs": result["logs"],
-        "elapsed": result["elapsed"],
-        "fixed": result["fixed"],
+        "after": _keep_after,
+        "defects_after": _keep_defects,
+        "logs": _keep_logs,
+        "elapsed": _keep_elapsed,
+        "fixed": _keep_fixed,
         # 修复建议（如体素重建）：透传给前端显示，不自动执行
-        "advice": result.get("advice"),
+        "advice": _keep_advice,
     })
     write_progress(outdir, 100, "完成", t0)
     _write_json(os.path.join(outdir, "result.json"), out)

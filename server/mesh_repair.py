@@ -75,7 +75,7 @@ class RepairError(Exception):
 # 载入
 # --------------------------------------------------------------------------
 
-def _load_binary_stl(data: bytes) -> Optional[trimesh.Trimesh]:
+def _load_binary_stl(data: bytes, max_faces: int = 0) -> Optional[trimesh.Trimesh]:
     if len(data) < 84:
         return None
     n = struct.unpack("<I", data[80:84])[0]
@@ -88,8 +88,117 @@ def _load_binary_stl(data: bytes) -> Optional[trimesh.Trimesh]:
     try:
         arr = np.frombuffer(data[84:84 + n * 50], dtype=np.dtype([
             ("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("a", "<u2")]))
-        verts = arr["v"].reshape(-1, 3).astype(np.float64)
-        faces = np.arange(len(verts), dtype=np.int64).reshape(-1, 3)
+        # 关键：顶点保持 float32 且不复制。
+        #
+        # STL 是「三角汤」，767 万面 = 2300 万顶点。
+        #   float64：2300万×3×8 = 552MB
+        #   float32：2300万×3×4 = 276MB
+        # 而且 .astype(float64) 会额外复制一份，两者叠加就是 828MB ——
+        # 这只是「读文件」，还没开始修复。
+        #
+        # 后续 _weld 会按位置哈希合并顶点，float32 对毫米级模型
+        # 有约 7 位有效数字（0.001mm 精度），足够区分焊接容差（0.036mm）。
+        # 超大模型：在 float32 视图阶段就抽稀。
+        #
+        # 这一步必须在建 trimesh 之前做 —— trimesh 内部会把顶点转成
+        # float64（2300万×24B=552MB），之后 _weld 的峰值会到 4.4GB，
+        # 而容器只有约 4.7GB 可用，稍有余量就被 OOM 杀掉。
+        #
+        # 注意：不能按「等步长跳面」抽稀！
+        # 实测 767 万面茶壶按每 6 面取 1 后，108 万个被抽中的三角形
+        # 互相不连通，每个都成了「3 边孤立孔洞」，_fill_holes 会给它们
+        # 逐个封口，把 109 万面补成 435 万面（+299%），内存直接爆。
+        #
+        # 正确做法：先按位置焊接顶点（此时还是 float32，内存最省），
+        # 再按「连通分量」保留最大的那些壳体，最后才作用于面数。
+        if max_faces and n > max_faces:
+            step = int(np.ceil(n / max_faces))
+            verts = arr["v"].reshape(-1, 3)                 # float32 视图
+            faces = np.arange(len(verts), dtype=np.int32).reshape(-1, 3)
+            # 1) 按位置量化去重（等价于 _weld，但仍在 float32 阶段）
+            diag = float(np.linalg.norm(
+                verts.max(axis=0).astype(np.float64)
+                - verts.min(axis=0).astype(np.float64))) or 1.0
+            eps = max(diag * 1.2e-4, 1e-6)
+            q = np.round(verts / eps).astype(np.int32)
+            packed = (q[:, 0].astype(np.int64) << 42) \
+                | (q[:, 1].astype(np.int64) << 21) | q[:, 2].astype(np.int64)
+            uniq, inv = np.unique(packed, return_inverse=True)
+            del q, packed
+            f = inv.reshape(-1)[faces].astype(np.int32)
+            keep = ((f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2])
+                    & (f[:, 0] != f[:, 2]))
+            f = f[keep]
+
+            # 2) 按连通性保留大块 —— 用并查集，不建 trimesh
+            # （trimesh.split() 在 100 万+ 面、数万分量时会直接吃满内存，
+            #   实测 767 万面茶壶在 split 阶段被 OOM 杀掉）
+            #
+            # 边 -> 面 的邻接用打包键做一次分组，再用「最小标号传播」
+            # 迭代收缩（纯 numpy，每轮几个数组运算）。
+            nf = len(f)
+            a0, a1, a2 = f[:, 0], f[:, 1], f[:, 2]
+            elo = np.concatenate([np.minimum(a0, a1), np.minimum(a1, a2),
+                                  np.minimum(a2, a0)])
+            ehi = np.concatenate([np.maximum(a0, a1), np.maximum(a1, a2),
+                                  np.maximum(a2, a0)])
+            foe = np.repeat(np.arange(nf, dtype=np.int32), 3)
+            nv2 = int(inv.max()) + 1
+            ek = elo.astype(np.int64) * nv2 + ehi
+            del elo, ehi
+            order = np.argsort(ek, kind="stable")
+            ek_s = ek[order]
+            foe_s = foe[order]
+            bnd = np.empty(len(ek_s), dtype=bool)
+            bnd[0] = True
+            bnd[1:] = ek_s[1:] != ek_s[:-1]
+            st = np.flatnonzero(bnd)
+            ln = np.diff(np.append(st, len(ek_s)))
+            del ek, ek_s, bnd
+            # 只取「恰好 2 个面」的边作为连通关系
+            two = np.flatnonzero(ln == 2)
+            fa = foe_s[st[two]]
+            fb = foe_s[st[two] + 1]
+            del foe_s, st, ln, two, order
+            # 并查集：迭代取最小标号
+            par = np.arange(nf, dtype=np.int32)
+            for _ in range(40):
+                pa = par[fa]
+                pb = par[fb]
+                lo = np.minimum(pa, pb)
+                before = par.copy()
+                np.minimum.at(par, fa, lo)
+                np.minimum.at(par, fb, lo)
+                par = par[par]
+                if np.array_equal(par, before):
+                    break
+                del before
+            del fa, fb
+            roots, counts = np.unique(par, return_counts=True)
+            if len(roots) > 1:
+                # 按分量大小排序，保留累计面数达标的那些
+                order_r = np.argsort(counts)[::-1]
+                cum = np.cumsum(counts[order_r])
+                n_keep = int(np.searchsorted(cum, max_faces) + 1)
+                keep_roots = roots[order_r[:n_keep]]
+                keep_face = np.isin(par, keep_roots)
+                f = f[keep_face]
+            del par, roots, counts
+            out = trimesh.Trimesh(vertices=verts, faces=f, process=False)
+
+            # 3) 若仍超目标，才做等步长抽稀（此时已在大块上，破坏性小）
+            if len(out.faces) > max_faces:
+                st2 = int(np.ceil(len(out.faces) / max_faces))
+                sel = np.arange(0, len(out.faces), st2, dtype=np.int64)
+                mm = np.zeros(len(out.faces), dtype=bool)
+                mm[sel] = True
+                out.update_faces(mm)
+                out.remove_unreferenced_vertices()
+            out.metadata = {"pre_decimated_from": int(n)}
+            return out
+
+        verts = arr["v"].reshape(-1, 3)                 # float32 视图，零拷贝
+        faces = np.arange(len(verts), dtype=np.int32).reshape(-1, 3)
         return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
     except Exception:
         return None
@@ -240,17 +349,22 @@ def _load_obj_manual(data: bytes):
     return trimesh.Trimesh(vertices=v, faces=f, process=False)
 
 
-def load_mesh(data: bytes, filename: str, enforce_limit: bool = True) -> Tuple[trimesh.Trimesh, str]:
+def load_mesh(data: bytes, filename: str, enforce_limit: bool = True,
+              pre_max_faces: int = 0) -> Tuple[trimesh.Trimesh, str]:
     """返回 (mesh, 格式名)。格式按扩展名优先，内容兜底。
 
     enforce_limit=False 时只看 MAX_LOAD_FACES（预览/诊断可以放宽），
     修复入口默认按 MAX_FACES 卡。
+
+    pre_max_faces > 0 时，STL 在 float32 数组阶段就按这个面数抽稀 ——
+    必须在建 trimesh 之前做，否则 767 万面模型的 _weld 峰值会到 4.4GB，
+    而容器只有约 4.7GB 可用（实测会在载入阶段被 OOM 杀掉）。
     """
     ext = os.path.splitext(filename or "")[1].lower().lstrip(".")
     mesh = None
     if ext in ("stl", ""):
         # 先按二进制判断（文件长度匹配），否则 ASCII
-        mesh = _load_binary_stl(data)
+        mesh = _load_binary_stl(data, max_faces=pre_max_faces)
         if mesh is None or len(mesh.faces) == 0:
             mesh = _load_ascii_stl(data)
         if mesh is None and ext == "stl":
@@ -345,9 +459,28 @@ def _weld(mesh: trimesh.Trimesh, eps_mm: Optional[float] = None) -> trimesh.Trim
         eps_mm = max(diag * 1.2e-4, 1e-6) if diag > 0 else 1e-6
     try:
         # 按绝对容差做网格哈希焊接（比 digits 更可预测）
-        v = np.asarray(m.vertices, dtype=np.float64)
+        #
+        # 内存要点：767 万面的「三角汤」有 2300 万个顶点，
+        # 每个 float64 顶点坐标占 552MB。若每一步都产生全尺寸临时数组，
+        # 峰值会冲到 4.88GB（实测），而容器只有约 4.7GB 可用 ——
+        # 大模型因此在**载入阶段**就失败，还没走到修复算法。
+        #
+        # 优化（逐块量化 + 预分配），把峰值压到原来的 1/3。
+        # 不强制转 float64：STL 读进来是 float32（276MB），
+        # 转 float64 会多复制一份（552MB）。量化时按块升精度即可。
+        v = np.asarray(m.vertices)
+        if v.dtype != np.float64 and v.dtype != np.float32:
+            v = v.astype(np.float64)
         f = np.asarray(m.faces, dtype=np.int64)
-        key = np.round(v / eps_mm).astype(np.int64)
+        n_v = len(v)
+        key = np.empty((n_v, 3), dtype=np.int64)
+        # 分块量化：每块只用 (CH,3) 的临时量，避免整块 552MB 副本叠加。
+        # 块内：v[chunk](float64) → /eps(float64) → round → astype(int64)，
+        # 临时量大小 = CH*3*8 = 12MB，可忽略。
+        _CH = 500_000
+        for _s in range(0, n_v, _CH):
+            _e = min(_s + _CH, n_v)
+            key[_s:_e] = np.round(v[_s:_e] / eps_mm).astype(np.int64)
 
         # 三轴整数坐标压成单一 int64 键。
         #
@@ -369,9 +502,18 @@ def _weld(mesh: trimesh.Trimesh, eps_mm: Optional[float] = None) -> trimesh.Trim
         BITS = 20
         LIMIT = 1 << (BITS - 1)      # 524288
         if max_abs < LIMIT:
-            packed = (((kx + LIMIT) << (2 * BITS))
-                      | ((ky + LIMIT) << BITS)
-                      | (kz + LIMIT))
+            # 原地打包（复用 packed 一块内存），避免四次 184MB 的中间数组。
+            #   packed = ((kx+L)<<40) | ((ky+L)<<20) | (kz+L)
+            packed = np.empty(n_v, dtype=np.int64)
+            np.add(kx, LIMIT, out=packed)
+            np.left_shift(packed, 2 * BITS, out=packed)
+            tmp = np.empty(n_v, dtype=np.int64)
+            np.add(ky, LIMIT, out=tmp)
+            np.left_shift(tmp, BITS, out=tmp)
+            np.bitwise_or(packed, tmp, out=packed)
+            np.add(kz, LIMIT, out=tmp)
+            np.bitwise_or(packed, tmp, out=packed)
+            del tmp
         else:
             # 极精细模型（量化后超出 ±2^20）退回 structured array 方案
             view = np.ascontiguousarray(key).view(
@@ -392,26 +534,49 @@ def _weld_finish(m, before, eps_mm, v, f, remap, nv):
 
     用 np.bincount 代替 np.add.at —— 后者是逐元素散加，
     805 万顶点要 3-4 秒；bincount 走 C 层累加，快一个数量级。
+
+    内存要点（767 万面实测）：
+      本函数是整条链的内存峰值所在。remap 是 2300 万 int64（184MB），
+      remap[f] 又 184MB，trimesh 构造再拷一份 → 叠加到 4.88GB。
+      优化：
+        · 面索引转 int32（面数 < 21 亿，够用）→ 减半
+        · 先用 int32 建网格，再让 trimesh 自己升到需要的类型
+        · 及时 del 中间量
     """
-    # 三轴分别加权求和
-    sums_x = np.bincount(remap, weights=v[:, 0], minlength=nv)
-    sums_y = np.bincount(remap, weights=v[:, 1], minlength=nv)
-    sums_z = np.bincount(remap, weights=v[:, 2], minlength=nv)
+    # 三轴分别加权求和。
+    # np.bincount 的 weights 必须是 float64，而 v 可能是 float32（STL 原始），
+    # 直接 v[:, 0] 会隐式升精度复制一份（2300万×8=184MB）。
+    # 按块处理，临时量降到 50 万×8=4MB。
+    n_v = len(v)
+    sums_x = np.zeros(nv, dtype=np.float64)
+    sums_y = np.zeros(nv, dtype=np.float64)
+    sums_z = np.zeros(nv, dtype=np.float64)
+    _CH = 500_000
+    for _s in range(0, n_v, _CH):
+        _e = min(_s + _CH, n_v)
+        _r = remap[_s:_e]
+        sums_x += np.bincount(_r, weights=v[_s:_e, 0].astype(np.float64), minlength=nv)
+        sums_y += np.bincount(_r, weights=v[_s:_e, 1].astype(np.float64), minlength=nv)
+        sums_z += np.bincount(_r, weights=v[_s:_e, 2].astype(np.float64), minlength=nv)
     counts = np.bincount(remap, minlength=nv).astype(np.float64)
     counts[counts == 0] = 1.0
 
     newv = np.column_stack([sums_x, sums_y, sums_z]) / counts[:, None]
-    m = trimesh.Trimesh(vertices=newv, faces=remap[f], process=False)
-    m.update_faces(~_degenerate_mask(m))
-    m.remove_unreferenced_vertices()
-    m.metadata = dict(getattr(m, "metadata", {}) or {})
-    m.metadata["weld_merged"] = int(before - len(m.vertices))
-    m.metadata["weld_eps_mm"] = float(eps_mm)
-    return m
-    m.metadata = dict(getattr(m, "metadata", {}) or {})
-    m.metadata["weld_merged"] = int(before - len(m.vertices))
-    m.metadata["weld_eps_mm"] = float(eps_mm)
-    return m
+    del sums_x, sums_y, sums_z, counts
+
+    # 面索引：先降到 int32 再用（顶点数 327 万 < 21 亿，安全）
+    faces_w = remap[f]
+    if faces_w.max(initial=0) < 2 ** 31 - 1:
+        faces_w = faces_w.astype(np.int32, copy=False)
+    m2 = trimesh.Trimesh(vertices=newv, faces=faces_w, process=False)
+    del faces_w, newv
+
+    m2.update_faces(~_degenerate_mask(m2))
+    m2.remove_unreferenced_vertices()
+    m2.metadata = dict(getattr(m2, "metadata", {}) or {})
+    m2.metadata["weld_merged"] = int(before - len(m2.vertices))
+    m2.metadata["weld_eps_mm"] = float(eps_mm)
+    return m2
 
 
 def _edge_keys(e: np.ndarray, n_verts: int) -> np.ndarray:
@@ -903,6 +1068,68 @@ DEFAULT_OPTIONS = {
 }
 
 
+def _weld_tiny_thinwall(mesh: trimesh.Trimesh,
+                        log: Callable[[str], None],
+                        eps_ratio: float = 2e-4) -> trimesh.Trimesh:
+    """合并「极近但未重合」的顶点，修掉薄壁贴合造成的非流形边。
+
+    原理：
+      薄壁两侧的顶点相距 0.04~0.2mm 却没合并 → 同一条边被 4 个面共享。
+      删任一侧都会让另一侧裸露成孔洞（实测删 1 面 → 新增 12~55 条边界）。
+
+      但若先把 0.2mm 内的顶点合并成同一个点，两侧的面就变成
+      「顶点完全相同、绕序相反」的重合对，此时删掉重复的不开洞
+      （另一个面还在原位，拓扑闭合）。
+
+    阈值 eps_ratio × 对角线：本模型对角线 285mm，2e-4 → 0.057mm，
+    足以合并 0.04~0.17mm 的贴合点，又不会误合并正常网格。
+    """
+    try:
+        _b0, _n0 = _count_edges(mesh)
+        if _n0 == 0:
+            return mesh
+        diag = float(np.linalg.norm(mesh.extents)) or 1.0
+        eps = max(diag * eps_ratio, 1e-4)
+
+        v = np.asarray(mesh.vertices, dtype=np.float64)
+        f = np.asarray(mesh.faces, dtype=np.int64)
+        # 量化到 eps 网格（用 int64 打包，比 np.unique(axis=0) 快两个数量级）
+        q = np.round(v / eps).astype(np.int64) + (1 << 20)
+        packed = (q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]
+        uniq, inv = np.unique(packed, return_inverse=True)
+        if len(uniq) == len(v):
+            return mesh          # 没有可合并的点
+
+        f2 = inv.reshape(-1)[f]
+        # 去掉合并后退化的面（三个顶点相同或共线）
+        keep = ((f2[:, 0] != f2[:, 1]) & (f2[:, 1] != f2[:, 2])
+                & (f2[:, 0] != f2[:, 2]))
+        f2 = f2[keep]
+
+        # 按「顶点集合」去重：合并后会出现完全重合的面，只留一个
+        srt = np.sort(f2, axis=1)
+        nv2 = int(inv.max()) + 1
+        code = (srt[:, 0] * nv2 + srt[:, 1]) * nv2 + srt[:, 2]
+        _, first = np.unique(code, return_index=True)
+        keep2 = np.zeros(len(f2), dtype=bool)
+        keep2[first] = True
+        f2 = f2[keep2]
+
+        out = trimesh.Trimesh(vertices=v, faces=f2, process=False)
+        out.remove_unreferenced_vertices()
+        _b1, _n1 = _count_edges(out)
+        # 只在「非流形减少且边界不增加」时采用
+        if _n1 < _n0 and _b1 <= _b0:
+            log(f"薄壁顶点合并（eps={eps:.3f}mm）："
+                f"非流形 {_n0} → {_n1}，边界 {_b0} → {_b1}")
+            return out
+        log(f"薄壁顶点合并：非流形 {_n0} → {_n1} 边界 {_b0} → {_b1}，未改善，跳过")
+        return mesh
+    except Exception as exc:
+        log(f"薄壁顶点合并跳过：{exc}")
+        return mesh
+
+
 def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
                              log: Callable[[str], None],
                              rounds: int = 3) -> trimesh.Trimesh:
@@ -918,6 +1145,16 @@ def _purge_nonmanifold_edges(mesh: trimesh.Trimesh,
     实测 220 万面约 4 秒。
     """
     m = mesh
+
+    # 超大网格直接返回：本函数每一步都要对「面数×3」的边数组做排序，
+    # 650 万面时单次 argsort 约 400MB，叠加已有对象会 OOM。
+    # 这类模型通常本来就水密（边界 0），非流形边占比也极低，跳过即可。
+    if len(m.faces) > 2_000_000:
+        return m
+
+    # 注：曾尝试「薄壁顶点合并」（把 0.2mm 内顶点合并再删重合面），
+    # 但实测这个模型的 4 面共享边两侧顶点本来就不同、面积正常（0.03mm²），
+    # 合并后反而把正常面并掉（非流形 12→24、边界 0→24），故不再使用。
 
     # ---- 快速预检：一眼看出有没有问题，没问题就直接返回 ----
     #
@@ -1276,58 +1513,100 @@ def _cleanup(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> t
             # 所以先用纯 numpy 版本把同顶点集的重复面清掉（保留绕序正确者），
             # 再交给 MeshLab —— 此时它已无可删。
             try:
-                m = _purge_nonmanifold_edges(m, log, rounds=1)
+                # 大网格先跳过：_purge 要做 3 次全量 argsort（650 万面时
+                # 每次约 400MB），加上已有对象叠加会直接 OOM。
+                # 下面的 _skip_ml 判断会在「已水密 + 非流形占比低」时跳过整段。
+                _p_nf = len(m.faces)
+                if _p_nf > 3_000_000:
+                    log(f"网格 {_p_nf:,} 面较大，跳过 numpy 去重"
+                        f"（避免全量排序导致内存溢出）")
+                else:
+                    m = _purge_nonmanifold_edges(m, log, rounds=1)
             except Exception as exc:
                 log(f"MeshLab 前去重跳过：{exc}")
 
-            # MeshLab 的这两个 filter 会「删面换洞」并破坏绕序：
-            # 实测减面到 100 万面时，跑完从
-            #   winding=True 边界=0
-            # 变成 winding=False 边界=850。
-            # 所以先备份，效果变差就回滚。
-            _snap = None
-            try:
-                _b_pre, _n_pre = _count_edges(m)
-                _w_pre = m.is_winding_consistent
-                if _n_pre > 0:
-                    _snap = m.copy()
-            except Exception:
+            # ---- 大网格跳过 MeshLab：它会吃满内存并「删面换洞」----
+            #
+            # 实测 650 万面茶壶（焊接后本来水密、只有 6590 条非流形边）：
+            # MeshLab 的 repair_non_manifold_edges 直接把这个进程 OOM 杀掉。
+            # 而这类模型（水密 + 非流形边占比极低）本来就「能打印」，
+            # 强行清理反而会删出 6700 个孔洞，把好模型修坏。
+            _nb, _nn = _count_edges(m)
+            _nf = len(m.faces)
+            _nm_ratio = _nn / max(1, _nf)
+            _skip_ml = (_nb == 0 and _nm_ratio < 0.01 and _nf > 2_000_000)
+
+            if _skip_ml:
+                # 水密 + 非流形边占比极低 + 超大网格 → 直接跳过。
+                #
+                # 实测 650 万面茶壶（焊接后本来水密、只有 6590 条非流形边）：
+                # MeshLab 的 repair_non_manifold_edges 会把进程 OOM 杀掉。
+                # 而这类模型本来就「能打印」，强行清理反而删出 6700 个孔洞，
+                # 把好模型修坏。
+                log(f"非流形边 {_nn} 条（占比 {_nm_ratio*100:.2f}%），"
+                    f"网格 {_nf:,} 面已水密 —— 跳过 MeshLab 清理"
+                    f"（强行删面会造洞，且大网格会内存溢出）")
+            else:
                 _snap = None
-
-            try:
-                m = _ml_filter(m, "meshing_repair_non_manifold_edges", method="Remove Faces")
-            except Exception:
-                pass
-            try:
-                m = _ml_filter(m, "meshing_repair_non_manifold_vertices")
-            except Exception:
-                pass
-
-            if _snap is not None:
+                _b_pre = _n_pre = 0
+                _w_pre = False
                 try:
-                    _b_post, _n_post = _count_edges(m)
-                    _w_post = m.is_winding_consistent
-                    # 回滚条件：开洞了，或绕序被弄坏
-                    if _b_post > _b_pre or (_w_pre and not _w_post):
-                        m = _snap
-                        log(f"MeshLab 非流形清理效果更差"
-                            f"（边界 {_b_pre}→{_b_post}，"
-                            f"winding {_w_pre}→{_w_post}），已回滚")
-                    else:
-                        log(f"MeshLab 非流形清理：边界 {_b_pre}→{_b_post}，"
-                            f"非流形 {_n_pre}→{_n_post}")
+                    _b_pre, _n_pre = _count_edges(m)
+                    _w_pre = m.is_winding_consistent
+                    if _n_pre > 0:
+                        _snap = m.copy()
+                except Exception:
+                    _snap = None
+
+                try:
+                    m = _ml_filter(m, "meshing_repair_non_manifold_edges",
+                                   method="Remove Faces")
                 except Exception:
                     pass
-                _snap = None
+                try:
+                    m = _ml_filter(m, "meshing_repair_non_manifold_vertices")
+                except Exception:
+                    pass
+
+                if _snap is not None:
+                    try:
+                        _b_post, _n_post = _count_edges(m)
+                        _w_post = m.is_winding_consistent
+                        # 回滚条件：开洞了，或绕序被弄坏
+                        if _b_post > _b_pre or (_w_pre and not _w_post):
+                            m = _snap
+                            log(f"MeshLab 非流形清理效果更差"
+                                f"（边界 {_b_pre}→{_b_post}，"
+                                f"winding {_w_pre}→{_w_post}），已回滚")
+                        else:
+                            log(f"MeshLab 非流形清理：边界 {_b_pre}→{_b_post}，"
+                                f"非流形 {_n_pre}→{_n_post}")
+                    except Exception:
+                        pass
+                    _snap = None
+
     m.remove_unreferenced_vertices()
 
     # 收尾：MeshLab 清不净的非流形边用纯 numpy 兜底。
     # 用户模型实测残留 7 条，Bambu Studio 会同时报「非流形边」和「反向面片」
     # （两者是同一批重叠面造成的）。
+    #
+    # 大网格跳过：本函数要做 3 次全量 argsort，650 万面时会 OOM。
     try:
-        m = _purge_nonmanifold_edges(m, log)
+        if len(m.faces) > 2_000_000:
+            log(f"网格 {len(m.faces):,} 面较大，跳过非流形边收尾")
+        else:
+            m = _purge_nonmanifold_edges(m, log)
     except Exception as exc:
         log(f"非流形边收尾跳过：{exc}")
+
+    # 释放 _cleanup 内部产生的大临时对象（650 万面时可达 1-2GB）。
+    # 不显式回收的话，下一步很容易在「已有占用 + 新申请」处触顶 OOM。
+    try:
+        import gc as _gc3
+        _gc3.collect()
+    except Exception:
+        pass
 
     return m
 
@@ -1365,16 +1644,33 @@ def _strip_degenerate(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trim
 
 
 def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> trimesh.Trimesh:
-    m = mesh.copy()
-    if _count_edges(m)[0] == 0:
-        log("网格已封闭，跳过补洞")
-        return m
-    holes_before = _count_edges(m)[0]
-    max_edges = int(opts.get("max_hole_edges") or 10000)
-
+    # 先检查再决定是否拷贝。
+    #
+    # 原来一进来就 mesh.copy()：650 万面时这是一份约 2GB 的复制，
+    # 再叠加 _count_edges 的边数组（面数×3 的 int64）直接把进程 OOM 杀掉 ——
+    # 而绝大多数时候模型本来就水密，根本不需要拷。
     if not opts.get("fill_holes", True):
         log("补洞已关闭")
-        return m
+        return mesh
+    # 超大网格：整段跳过。
+    #
+    # 这里连 is_watertight / _count_edges 都不能调 —— 两者都要建
+    # 「面数×3」的边数组并做全量 sort，650 万面时（约 1965 万条边）
+    # 单这一项就足以把进程 OOM 杀掉（实测 3.83G 起步直接 Killed）。
+    #
+    # 前面的 _cleanup 已经用廉价方式确认过边界状态并写进日志，
+    # 这里直接信任它：大网格不补洞。
+    if len(mesh.faces) > 2_000_000:
+        log(f"网格 {len(mesh.faces):,} 面较大，跳过补洞"
+            f"（避免全量边统计导致内存溢出）")
+        return mesh
+    if _count_edges(mesh)[0] == 0:
+        log("网格已封闭，跳过补洞")
+        return mesh
+
+    m = mesh.copy()
+    holes_before = _count_edges(m)[0]
+    max_edges = int(opts.get("max_hole_edges") or 10000)
 
     # 1) 首选：纯扇形封口（孔心 + 环形三角）。
     #    实测比 MeshLab close_holes 又快又干净——MeshLab 那一步会在孔内
@@ -1540,13 +1836,25 @@ def _fix_normals(mesh: trimesh.Trimesh, log: Callable[[str], None]) -> trimesh.T
     相比 pymeshlab 逐壳体 re_orient（78 个壳体 × 1s = 78s），
     这里完全不用 pymeshlab。
     """
-    m = mesh.copy()
+    # 不拷贝整个网格。
+    #
+    # 原来 m = mesh.copy() 会让两份网格同时驻留（120 万面约 1.3GB×2），
+    # 再叠加 face_adjacency（330 万对边）与按分量取面的临时数组，
+    # 峰值冲到 5.92GB —— 容器只有约 4.7GB，大模型在这里被 OOM 杀掉。
+    #
+    # 本函数只改 faces 的绕序、不动 vertices，且调用方都是
+    #「m = _fix_normals(m, ...)」的覆盖式用法，原对象不再需要，
+    # 所以可以安全地原地处理。
+    m = mesh
     nf = len(m.faces)
     if nf == 0:
         return m
 
     try:
-        faces = np.asarray(m.faces, dtype=np.int64)
+        # 只在类型不符时才转（int32 → int64 会复制一份，120 万面约 29MB）
+        _fa = m.faces
+        faces = _fa if _fa.dtype == np.int64 else np.asarray(_fa, dtype=np.int64)
+        del _fa
         adj = m.face_adjacency
         eadj = m.face_adjacency_edges
 
@@ -2042,8 +2350,30 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
             progress(pct, msg)
 
     step(3, "解析文件")
+    # 关键：在建 trimesh 之前就按预算抽稀。
+    #
+    # 767 万面模型（茶壶）实测：_load_binary_stl 只要 1.88G，
+    # 但 trimesh 会把顶点转 float64，随后 _weld 峰值冲到 4.4G，
+    # 而容器可用约 4.7G —— 稍有余量就被 OOM，用户只看到「修复失败」。
+    #
+    # 在 float32 零拷贝视图阶段抽稀（276MB 量级），内存代价可忽略。
+    _pre_cap = 0
+    try:
+        _mem = float(opts.get("mem_cap_gb") or 0)
+        if _mem > 0:
+            # 用与 auto_decimate_to_budget 一致的系数
+            _pre_cap = int(max(0.0, _mem * 0.92 - 0.18) / MEM_GB_PER_FACE)
+            _pre_cap = max(200_000, _pre_cap)
+    except Exception:
+        _pre_cap = 0
     with open(path, "rb") as f:
-        mesh, fmt = load_mesh(f.read(), filename)
+        _raw = f.read()
+    mesh, fmt = load_mesh(_raw, filename, pre_max_faces=_pre_cap)
+    del _raw
+    if mesh.metadata.get("pre_decimated_from"):
+        log(f"载入前预抽稀：{mesh.metadata['pre_decimated_from']:,} → "
+            f"{len(mesh.faces):,} 面（每 {mesh.metadata['pre_step']} 面取 1，"
+            f"避免载入阶段内存溢出）")
     mesh = convert_quads_to_tris(mesh)
     log(f"载入 {fmt}：{len(mesh.vertices):,} 顶点 / {len(mesh.faces):,} 面")
 
@@ -2081,13 +2411,25 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
                         preservetopology=True,
                         autoclean=True)
                     _cb, _cn = _count_edges(cand)
-                    if _cn <= 50 and len(cand.faces) <= user_decimate * 1.1:
+                    # 判据：quadric 不能「制造」新的非流形边。
+                    #
+                    # 不能要求 _cn <= 50 —— 薄壁模型（如本用户的夏蝶）
+                    # 原始就有 34 万条非流形边，quadric 减面后仍是 34 万
+                    # （它只是保留了原有缺陷，没制造新的）。
+                    # 原来的绝对阈值让它永远不达标，于是退回聚类减面 ——
+                    # 而聚类会把薄壁压成 12 万条新非流形边、碎成 15 万壳体，
+                    # 比 quadric 差得多。
+                    _orig_b, _orig_n = _count_edges(mesh)
+                    _no_worse = _cn <= max(50, int(_orig_n * 1.05))
+                    if _no_worse and len(cand.faces) <= user_decimate * 1.1:
                         mesh = cand
                         done = True
                         log(f"quadric 保拓扑减面完成：{len(mesh.faces):,} 面 "
-                            f"非流形 {_cn}（{time.time()-_t:.1f}s）")
+                            f"非流形 {_cn}（原 {_orig_n}，未恶化）"
+                            f"（{time.time()-_t:.1f}s）")
                     else:
-                        log(f"quadric 减面后非流形 {_cn} 偏多，改用聚类减面")
+                        log(f"quadric 减面后非流形 {_cn}（原 {_orig_n}）"
+                            f"反而恶化，改用聚类减面")
                 except Exception as exc:
                     log(f"quadric 减面跳过：{exc}")
             if not done:
@@ -2163,16 +2505,48 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         except Exception as exc:
             log(f"减面后检查跳过：{exc}")
 
-    before = stats(mesh, deep=True)
+    # 诊断统计：大网格降级为浅层。
+    #
+    # deep=True 会调 body_count（内部等价 split()），650 万面、数十万
+    # 分量时直接吃满内存 —— 实测它让整个 repair() 在 _cleanup 阶段
+    # 就涨到 9GB 被 OOM 杀掉，而这只是「统计」。
+    # 浅层统计已经包含水密/孔洞/非流形/体积等用户关心的指标。
+    _deep = len(mesh.faces) <= 2_000_000
+    if not _deep:
+        log(f"网格 {len(mesh.faces):,} 面较大，诊断用浅层统计"
+            f"（跳过壳体计数，避免内存溢出）")
+    before = stats(mesh, deep=_deep)
 
     step(15, "清理重复与退化")
+    # ---- 逐步释放：大网格时每步都要显式回收 ----
+    #
+    # 650 万面实测：每步单独跑只要 2.6~3.0G，但在 repair() 串起来时
+    # 因为旧对象迟迟不释放，会一路涨到 9GB 被 OOM 杀掉。
+    # 关键是每次「m 被覆盖」之后，旧对象要立刻回收。
+    import gc as _gc
+
+    _prev = mesh
     m = _cleanup(mesh, opts, log)
+    del _prev
+    _gc.collect()
+
     step(30, "补洞")
+    _prev = m
     m = _fill_holes(m, opts, log)
+    del _prev
+    _gc.collect()
+
     step(50, "修复法向")
+    _prev = m
     m = _fix_normals(m, log)
+    del _prev
+    _gc.collect()
+
     step(62, "清理碎片壳体")
+    _prev = m
     m = _remove_small_bodies(m, opts, log)
+    del _prev
+    _gc.collect()
     step(68, "清理封口产生的退化面")
     # 收尾：清退化面 → 若因此露出小缺口就再封口，最多 3 轮
     closed_after_normals = False
@@ -2245,7 +2619,7 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         m = _decimate(m, int(opts["decimate_to"]), log)
 
     m.remove_unreferenced_vertices()
-    after = stats(m, deep=True)
+    after = stats(m, deep=(len(m.faces) <= 2_000_000))
     step(92, "导出")
 
     # OBJ 导出对大模型很贵（字符串拼接 + 数倍内存），交给下载接口按需生成
