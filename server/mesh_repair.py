@@ -1863,6 +1863,27 @@ def _fill_holes(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -
             try:
                 if fan_blocked:
                     log("改用未受破坏的原始网格直接调用 MeshFix（避免坏候选叠加）")
+                    # 第一阶段：限制孔洞边数，只做局部补洞以保住原表面。
+                    # 未命名.stl 实测 116453 面 / 122187.8mm² / 最大面 341.3，
+                    # 面积与原图只差约 1%，而不是默认全局重建的 +84%。
+                    try:
+                        seed = pymeshfix.MeshFix(
+                            np.asarray(mf_src.vertices, dtype=np.float64),
+                            np.asarray(mf_src.faces, dtype=np.int32))
+                        seed.join_closest_components()
+                        ret = seed.fill_holes(n_edges=200, refine=True)
+                        mid = trimesh.Trimesh(
+                            np.asarray(seed.points, dtype=np.float64),
+                            np.asarray(seed.faces, dtype=np.int64), process=False)
+                        ok_mid, why_mid = _shape_safe(base_metrics, mid)
+                        if ok_mid and len(mid.faces) > 0:
+                            mf_src = mid
+                            log(f"MeshFix 局部保形预修完成：{len(mid.faces):,} 面，"
+                                f"填充 {ret} 个受限孔洞，面积仍保持原表面")
+                        else:
+                            log(f"MeshFix 局部预修结果不安全（{why_mid}），退回直接重建")
+                    except Exception as exc_mid:
+                        log(f"MeshFix 局部预修跳过：{exc_mid}")
                 mf = pymeshfix.MeshFix(
                     np.asarray(mf_src.vertices, dtype=np.float64),
                     np.asarray(mf_src.faces, dtype=np.int32))
