@@ -2454,7 +2454,7 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     _smart_mesh = None
     _smart_input_faces = -1
     _can_smart = (
-        len(mesh.faces) <= 400_000
+        len(mesh.faces) <= 1_000_000
         and not mesh.metadata.get("pre_decimated_from")
         and not opts.get("voxel_remesh")
         and not int(opts.get("smooth_iters") or 0)

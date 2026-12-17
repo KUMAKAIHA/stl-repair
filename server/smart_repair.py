@@ -11,13 +11,14 @@
 """
 from __future__ import annotations
 
+import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import trimesh
 
-SMART_MAX_FACES = 400_000
+SMART_MAX_FACES = 1_000_000
 _PACK = 67108864.0   # 2^26，与本地 JS 的边键一致（顶点数 < 6700 万）
 
 
@@ -496,6 +497,43 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
     try:
         v, f = _adaptive_weld(v, f, log)
         before = trimesh.Trimesh(vertices=v.copy(), faces=f.copy(), process=False)
+        # 近流形模型（如杯子）：真实拓扑已经几乎闭合，只剩少量重复贴合的
+        # 非流形边或小裂口。此时 MeshFix 直接基于「精确焊接后的原始拓扑」
+        # 修复效果最好：实测两个杯子与 Formware 参考的面积/体积只差千分之一，
+        # 而旧管线会先粗焊、删面、再反复补洞反而越修越坏。
+        b_seed, n_seed = _edge_counts(v, f)
+        if (b_seed > 0 or n_seed > 0) and b_seed <= 128 and n_seed <= 256:
+            try:
+                import pymeshfix
+                log(f"检测到近流形拓扑（边界 {b_seed}、非流形 {n_seed}），"
+                    "直接对精确焊接后的原网格调用 MeshFix 消除局部缺陷")
+                t_mf = time.time()
+                mf = pymeshfix.MeshFix(
+                    np.asarray(v, dtype=np.float64),
+                    np.asarray(f, dtype=np.int32))
+                mf.repair(joincomp=False, remove_smallest_components=False)
+                ov = np.asarray(mf.points, dtype=np.float64)
+                of = np.asarray(mf.faces, dtype=np.int64)
+                ob, on = _edge_counts(ov, of)
+                oc = _winding_conflicts(ov, of)
+                oa = _tri_area_sum(ov, of)
+                om = _max_face_area(ov, of)
+                ok_area = area_raw * 0.90 <= oa <= area_raw * 1.10
+                ok_max = om <= max(max_raw * 25.0, max_raw + 0.10 * float(np.dot(
+                    np.ptp(v, axis=0), np.ptp(v, axis=0))))
+                ok_faces = len(of) >= len(f) * 0.50
+                if ob == 0 and on == 0 and oc == 0 and ok_area and ok_max and ok_faces:
+                    out = trimesh.Trimesh(vertices=ov, faces=of, process=False)
+                    log(f"近流形精确修复完成：{len(of):,} 面，边界 0，非流形 0，"
+                        f"绕序冲突 0，面积 {oa:.2f}，最大面 {om:.3f}"
+                        f"（{time.time() - t_mf:.1f}s）")
+                    return {"before": before, "mesh": out,
+                            "meta": {"faces": len(of), "area": oa, "max_face": om,
+                                     "path": "near_manifold_meshfix"}}
+                log(f"近流形 MeshFix 结果未通过验收（边界 {ob}、非流形 {on}、"
+                    f"绕序 {oc}、面积 {oa:.2f}、最大面 {om:.3f}），继续通用保形管线")
+            except Exception as exc:
+                log(f"近流形 MeshFix 候选异常，继续通用保形管线：{type(exc).__name__}: {exc}")
         v, f = _remove_duplicate_faces(v, f, log)
         # 只删面积数值为零的面；不能用旧的 diag²×1e-12 阈值删细长支撑面。
         t = v[f]
