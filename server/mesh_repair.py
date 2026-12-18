@@ -969,7 +969,21 @@ def stats(mesh: trimesh.Trimesh, deep: bool = True) -> Dict:
             out["bodies"] = int(mesh.body_count)
         except Exception:
             out["bodies"] = 0
-        out["volume"] = 0.0
+        # 大网格体积用分批有符号四面体公式 O(n) 计算，避免 trimesh.volume
+        # 内部重建邻接表；此前浅统计直接返回 0，UI 会把已成功修复的 250 万面
+        # 水密模型显示成 0 体积。每批 50 万面，临时数组约数十 MB 可控。
+        try:
+            vv = np.asarray(mesh.vertices, dtype=np.float64)
+            ff = np.asarray(mesh.faces, dtype=np.int64)
+            vol6 = 0.0
+            for s in range(0, len(ff), 500_000):
+                tri = vv[ff[s:s + 500_000]]
+                vol6 += float(np.einsum("ij,ij->i", tri[:, 0],
+                                         np.cross(tri[:, 1], tri[:, 2])).sum())
+                del tri
+            out["volume"] = round(vol6 / 6.0, 4)
+        except Exception:
+            out["volume"] = 0.0
         out["euler"] = 0
 
     try:
