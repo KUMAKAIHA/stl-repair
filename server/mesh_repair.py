@@ -2503,7 +2503,9 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     # 千万面级：Python 读取整份三角汤前，先用 MeshLab 原生直读+保拓扑减面。
     # 只在已知二进制 STL 面数 > 600 万且预算给出目标时启用；中小模型完全不变。
     _use_native = False
-    if HAS_MESHLAB and path.lower().endswith(".stl") and _pre_cap > 0:
+    # 2026-12-18 千万面实测：pymeshlab 直接载入 900 万+面/511MB 会耗尽主机内存，
+    # 造成 API/SSH 短暂失联。该原生捷径在完成独立子进程限额/流式解析前禁用。
+    if False and HAS_MESHLAB and path.lower().endswith(".stl") and _pre_cap > 0:
         try:
             with open(path, "rb") as _hf:
                 _head = _hf.read(84)
