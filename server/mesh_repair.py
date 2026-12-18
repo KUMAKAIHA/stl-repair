@@ -1048,6 +1048,42 @@ def _from_ml(ms) -> trimesh.Trimesh:
     return trimesh.Trimesh(vertices=v, faces=f, process=False)
 
 
+def _native_preload_stl(path: str, target_faces: int, log: Callable[[str], None]) -> Optional[trimesh.Trimesh]:
+    """超大 STL：由 MeshLab 原生 C++ 直接读文件并保拓扑 quadric 减面。
+
+    避免 Python 先构造全量三角汤把内存吃满。失败返回 None，由调用方报错/回退。
+    """
+    if not HAS_MESHLAB or target_faces <= 0:
+        return None
+    with _MESHLAB_LOCK:
+        ms = pymeshlab.MeshSet()
+        try:
+            t0 = time.time()
+            ms.load_new_mesh(path)
+            m0 = ms.current_mesh()
+            n0, v0 = int(m0.face_number()), int(m0.vertex_number())
+            log(f"原生流式预载：{n0:,} 面 / {v0:,} 顶点（{time.time()-t0:.1f}s）")
+            ms.apply_filter("meshing_decimation_quadric_edge_collapse",
+                            targetfacenum=int(target_faces),
+                            preservetopology=True, autoclean=True)
+            m1 = ms.current_mesh()
+            n1 = int(m1.face_number())
+            if n1 == 0 or n1 > n0:
+                log(f"原生预载减面无有效结果（{n0:,} → {n1:,}），放弃")
+                return None
+            out = _from_ml(ms)
+            log(f"原生 quadric 保拓扑预减面：{n0:,} → {n1:,} 面（{time.time()-t0:.1f}s）")
+            return out
+        except Exception as exc:
+            log(f"原生预载减面失败：{type(exc).__name__}: {exc}")
+            return None
+        finally:
+            try:
+                ms.clear()
+            except Exception:
+                pass
+
+
 def _ml_filter(mesh: trimesh.Trimesh, name: str, **kw) -> trimesh.Trimesh:
     # 全局串行：pymeshlab 的多线程调用会 segfault（libfilter_meshing.so）
     with _MESHLAB_LOCK:
@@ -2462,10 +2498,33 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
             _pre_cap = max(200_000, _pre_cap)
     except Exception:
         _pre_cap = 0
-    with open(path, "rb") as f:
-        _raw = f.read()
-    mesh, fmt = load_mesh(_raw, filename, pre_max_faces=_pre_cap, defer_weld=True)
-    del _raw
+    mesh = None
+    fmt = "STL"
+    # 千万面级：Python 读取整份三角汤前，先用 MeshLab 原生直读+保拓扑减面。
+    # 只在已知二进制 STL 面数 > 600 万且预算给出目标时启用；中小模型完全不变。
+    _use_native = False
+    if HAS_MESHLAB and path.lower().endswith(".stl") and _pre_cap > 0:
+        try:
+            with open(path, "rb") as _hf:
+                _head = _hf.read(84)
+            if len(_head) == 84:
+                _nraw = int(struct.unpack("<I", _head[80:84])[0])
+                _size_raw = os.path.getsize(path)
+                if _nraw > 6_000_000 and _size_raw == 84 + 50 * _nraw:
+                    _target = min(int(_pre_cap), MAX_REPAIR_FACES)
+                    if _nraw > _target:
+                        log(f"检测到特大 STL：{_nraw:,} 面；采用原生直读避免 Python 全量三角汤")
+                        _native = _native_preload_stl(path, _target, log)
+                        if _native is not None and len(_native.faces) > 0:
+                            mesh, fmt = _native, "STL"
+                            _use_native = True
+        except Exception as _nexc:
+            log(f"原生预载检查跳过：{type(_nexc).__name__}: {_nexc}")
+    if not _use_native:
+        with open(path, "rb") as f:
+            _raw = f.read()
+        mesh, fmt = load_mesh(_raw, filename, pre_max_faces=_pre_cap, defer_weld=True)
+        del _raw
     # 先走保形管线（与浏览器本地模式同一套语义）。它只接受「水密、无非流形、
     # 绕序一致、面积/包围盒没有爆炸」的结果；失败则回退到旧管线 + 安全阀。
     _smart_mesh = None
