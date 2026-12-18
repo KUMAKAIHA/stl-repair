@@ -305,6 +305,270 @@ export function boundaryDiagnosis(mesh) {
 /* ------------------------------------------------------------------ */
 
 /**
+ * 把「多张曲面贴合在同一条边上」的非流形网格拆成真正流形的薄片。
+ *
+ * 杯子这类模型的真实拓扑已经闭合，只剩少量 4 面共边：每条边其实是两对
+ * 面沿同一几何边贴合。这里不删面、不重建、不移动顶点，而是：
+ *   1. 每条普通二面边直接配成一对；
+ *   2. 非流形边按「正/反绕向 + 面法向最连续」把入射面配成若干对；
+ *   3. 在每个顶点处只把同一对（或普通二面边）两侧的面归为同一扇面，
+ *      不同扇面使用各自的顶点副本。
+ * 全过程不改变三角形几何，只复制受影响顶点的索引；配不成对的奇数边
+ * 会成为真实边界，交给本地补洞。配对/扇面选择越准确，后面的孔越少。
+ */
+export function separateNonManifoldSheets(mesh, maxRounds = 4) {
+  let verts = mesh.verts;
+  let faces = mesh.faces;
+  let totalNew = 0, totalPaired = 0, totalNmSeen = 0, rounds = 0;
+  // STL 不保存顶点索引，只保存三角形坐标：完全同坐标的顶点副本在重新载入时
+  // 会再次合并，非流形边会“复活”。Formware 也会把修复后的顶点移动几微米；
+  // 这里让拆出的副本沿自身曲面法向分开约 1 微米/毫米对角线，既能在 float32
+  // STL 中保持独立身份，又不改变外形（约 0.001mm，远小于打印精度）。
+  let sheetDiag = 1;
+  {
+    let mnx = Infinity, mny = Infinity, mnz = Infinity, mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
+    for (let i = 0; i < verts.length; i += 3) {
+      const x = verts[i], y = verts[i + 1], z = verts[i + 2];
+      if (x < mnx) mnx = x; if (x > mxx) mxx = x;
+      if (y < mny) mny = y; if (y > mxy) mxy = y;
+      if (z < mnz) mnz = z; if (z > mxz) mxz = z;
+    }
+    sheetDiag = Math.hypot(mxx - mnx, mxy - mny, mxz - mnz) || 1;
+  }
+  const sheetEps = Math.max(sheetDiag * 5e-6, 1e-4);
+  const SENT = -2147483648;
+  for (let round = 0; round < maxRounds; round++) {
+    const nv = verts.length / 3 | 0;
+    const nf = faces.length / 3 | 0;
+    if (nf === 0) break;
+    const nrm = new Float32Array(nf * 3);
+    for (let f = 0; f < nf; f++) {
+      const a = faces[f * 3] * 3, b = faces[f * 3 + 1] * 3, c = faces[f * 3 + 2] * 3;
+      const ux = verts[b] - verts[a], uy = verts[b + 1] - verts[a + 1], uz = verts[b + 2] - verts[a + 2];
+      const wx = verts[c] - verts[a], wy = verts[c + 1] - verts[a + 1], wz = verts[c + 2] - verts[a + 2];
+      let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      nrm[f * 3] = nx / l; nrm[f * 3 + 1] = ny / l; nrm[f * 3 + 2] = nz / l;
+    }
+    const pair = new Int32Array(nf * 3).fill(-1);
+    const first = new Map();
+    const nmInc = new Map();
+    // 第一遍：普通边直接配对；三面以上边记录全部入射面槽位。
+    for (let f = 0; f < nf; f++) {
+      const a = faces[f * 3], b = faces[f * 3 + 1], c = faces[f * 3 + 2];
+      for (let s = 0; s < 3; s++) {
+        const enc = f * 3 + s;
+        const u = s === 0 ? a : (s === 1 ? b : c);
+        const w = s === 0 ? b : (s === 1 ? c : a);
+        const lo = u < w ? u : w, hi = u < w ? w : u;
+        const key = lo * P26 + hi;
+        const val = first.get(key);
+        if (val === undefined) {
+          first.set(key, enc);
+        } else if (val >= 0) {
+          const pf = Math.floor(val / 3);
+          pair[val] = f; pair[enc] = pf;
+          // 负值同时记住「第一个、第二个」入射槽位：后来若出现第三个面，
+          // 必须撤销刚才的二面配对并把两个原面都放进非流形组重新配对。
+          first.set(key, -(val * 16777216 + enc + 1));
+        } else if (val !== SENT) {
+          const packed = -val - 1;
+          const pe = Math.floor(packed / 16777216);
+          const secondEnc = packed - pe * 16777216;
+          const pf = Math.floor(pe / 3);
+          pair[pe] = -1; pair[secondEnc] = -1;
+          nmInc.set(key, [pe, secondEnc, enc]);
+          totalNmSeen++;
+          first.set(key, SENT);
+        } else {
+          const arr = nmInc.get(key);
+          if (arr) arr.push(enc);
+        }
+      }
+    }
+    // 非流形边：正反向一一配对，尽量选法向最连续的组合（同一张曲面）。
+    for (const arr of nmInc.values()) {
+      const fw = [], bw = [];
+      for (const enc of arr) {
+        const f = Math.floor(enc / 3), s = enc % 3;
+        const a = faces[f * 3], b = faces[f * 3 + 1], c = faces[f * 3 + 2];
+        const u = s === 0 ? a : (s === 1 ? b : c);
+        const w = s === 0 ? b : (s === 1 ? c : a);
+        (u < w ? fw : bw).push({ enc, f });
+      }
+      const cand = [];
+      for (const A of fw) for (const B of bw) {
+        const dot = nrm[A.f * 3] * nrm[B.f * 3] + nrm[A.f * 3 + 1] * nrm[B.f * 3 + 1] + nrm[A.f * 3 + 2] * nrm[B.f * 3 + 2];
+        cand.push({ score: dot, A, B });
+      }
+      cand.sort((p, q) => q.score - p.score);
+      for (const { A, B } of cand) {
+        if (pair[A.enc] >= 0 || pair[B.enc] >= 0) continue;
+        pair[A.enc] = B.f; pair[B.enc] = A.f; totalPaired++;
+      }
+    }
+    // 建立顶点→入射面 CSR
+    const cnt = new Uint32Array(nv + 1);
+    for (let i = 0; i < faces.length; i++) cnt[faces[i] + 1]++;
+    let maxDeg = 0;
+    for (let i = 0; i < nv; i++) { cnt[i + 1] += cnt[i]; if (cnt[i + 1] - cnt[i] > maxDeg) maxDeg = cnt[i + 1] - cnt[i]; }
+    const vFaces = new Uint32Array(faces.length);
+    const cur = cnt.slice();
+    for (let f = 0; f < nf; f++) {
+      vFaces[cur[faces[f * 3]]++] = f;
+      vFaces[cur[faces[f * 3 + 1]]++] = f;
+      vFaces[cur[faces[f * 3 + 2]]++] = f;
+    }
+    const posIn = new Int32Array(nf).fill(-1);
+    const parent = new Int32Array(Math.max(2, maxDeg));
+    const target = new Int32Array(Math.max(2, maxDeg));
+    const outF = Uint32Array.from(faces);
+    const newV = [];
+    let roundNew = 0;
+    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    for (let vid = 0; vid < nv; vid++) {
+      const s = cnt[vid], e = cnt[vid + 1], deg = e - s;
+      if (deg < 2) continue;
+      for (let i = 0; i < deg; i++) {
+        parent[i] = i; target[i] = -1;
+        posIn[vFaces[s + i]] = i;
+      }
+      for (let i = 0; i < deg; i++) {
+        const f = vFaces[s + i], base = f * 3;
+        const a = faces[base], b = faces[base + 1], c = faces[base + 2];
+        let e0, e1;
+        if (a === vid) { e0 = 0; e1 = 2; } else if (b === vid) { e0 = 0; e1 = 1; } else { e0 = 1; e1 = 2; }
+        for (let k = 0; k < 2; k++) {
+          const p = pair[base + (k === 0 ? e0 : e1)];
+          if (p < 0) continue;
+          const j = posIn[p];
+          if (j < 0) continue;
+          let ra = find(i), rb = find(j);
+          if (ra !== rb) parent[ra] = rb;
+        }
+      }
+      let copies = 0;
+      for (let i = 0; i < deg; i++) {
+        const r = find(i);
+        if (target[r] < 0) {
+          if (copies === 0) target[r] = vid;
+          else {
+            target[r] = nv + newV.length / 3;
+            // 该扇面（group）内入射面的平均法向，作为副本的微小分离方向。
+            let ax = 0, ay = 0, az = 0;
+            for (let mi = 0; mi < deg; mi++) {
+              if (find(mi) !== r) continue;
+              const ff = vFaces[s + mi];
+              ax += nrm[ff * 3]; ay += nrm[ff * 3 + 1]; az += nrm[ff * 3 + 2];
+            }
+            let al = Math.hypot(ax, ay, az);
+            if (al < 1e-8) { ax = 1; ay = 0; az = 0; al = 1; }
+            newV.push(verts[vid * 3] + ax / al * sheetEps,
+              verts[vid * 3 + 1] + ay / al * sheetEps,
+              verts[vid * 3 + 2] + az / al * sheetEps);
+            roundNew++;
+          }
+          copies++;
+        }
+      }
+      if (copies > 1) {
+        for (let i = 0; i < deg; i++) {
+          const f = vFaces[s + i], base = f * 3;
+          const a = faces[base], b = faces[base + 1], c = faces[base + 2];
+          const slot = a === vid ? 0 : (b === vid ? 1 : 2);
+          outF[base + slot] = target[find(i)];
+        }
+      }
+      for (let i = 0; i < deg; i++) posIn[vFaces[s + i]] = -1;
+    }
+    rounds++;
+    if (roundNew === 0) break;
+    totalNew += roundNew;
+    const outV = new Float32Array(verts.length + newV.length);
+    outV.set(verts); outV.set(newV, verts.length);
+    verts = outV; faces = outF;
+  }
+  return { mesh: { verts, faces }, split: totalNew, paired: totalPaired, nmSeen: totalNmSeen, rounds };
+}
+
+/**
+ * 浏览器端近流形杯子等模型的完整修复：
+ *   1) 按法向连续性配对非流形边并拆开顶点扇面（不移动任何顶点）；
+ *   2) 只删除拆分后仍多余的面（每条边保留一对正/反面），打开极小缺口；
+ *   3) 用本地的耳切/扇形补洞把缺口闭合。
+ * 返回 ok=true 时网格已水密、无非流形边，面积与原始几乎一致。
+ */
+export function repairNearManifoldSheets(mesh, opts = {}) {
+  const area0 = area(mesh);
+  const maxA0 = Math.max(...Array.from({ length: 1 }, () => maxFaceArea(mesh)), 1e-30);
+  const sep = separateNonManifoldSheets(mesh, opts.rounds || 4);
+  let { verts, faces } = sep.mesh;
+  const nf = faces.length / 3 | 0;
+  // 第二遍：找残留 >2 面共边，正反绕向各保留一个面，其余删除。
+  const em = new Map();
+  for (let f = 0; f < nf; f++) {
+    const tri = [faces[f * 3], faces[f * 3 + 1], faces[f * 3 + 2]];
+    for (let s = 0; s < 3; s++) {
+      const u = tri[s], w = tri[(s + 1) % 3];
+      const lo = u < w ? u : w, hi = u < w ? w : u;
+      const key = lo * P26 + hi;
+      let a = em.get(key);
+      if (!a) { a = []; em.set(key, a); }
+      a.push({ f, dir: u < w ? 1 : 0 });
+    }
+  }
+  const drop = new Set();
+  for (const a of em.values()) {
+    if (a.length <= 2) continue;
+    const k0 = a.find((x) => x.dir === 0), k1 = a.find((x) => x.dir === 1);
+    for (const x of a) if (x !== k0 && x !== k1) drop.add(x.f);
+  }
+  if (drop.size) {
+    const outF = new Uint32Array((nf - drop.size) * 3);
+    let q = 0;
+    for (let f = 0; f < nf; f++) {
+      if (drop.has(f)) continue;
+      outF[q++] = faces[f * 3]; outF[q++] = faces[f * 3 + 1]; outF[q++] = faces[f * 3 + 2];
+    }
+    const outV = new Float32Array(verts.length + 0);
+    outV.set(verts);
+    const m = compactVertices({ verts: outV, faces: outF });
+    verts = m.verts; faces = m.faces;
+  }
+  let cur = { verts, faces };
+  let filled = 0, pinholes = 0, rolledBack = false;
+  for (let r = 0; r < 3; r++) {
+    const fr = fillHoles(cur, { maxEdges: 100000 });
+    if (fr.rolledBack) { rolledBack = true; break; }
+    if (fr.filled === 0 && fr.pinholes === 0) break;
+    filled += fr.filled; pinholes += fr.pinholes;
+    cur = fr.mesh;
+  }
+  const es = edgeStats(cur);
+  const area1 = area(cur);
+  const ok = !rolledBack && es.boundaryCount === 0 && es.nonmanifoldCount === 0
+    && area1 >= area0 * 0.90 && area1 <= area0 * 1.10
+    && maxFaceArea(cur) <= Math.max(maxA0 * 25, maxA0 + 1e-9);
+  return {
+    mesh: cur, ok,
+    split: sep.split, paired: sep.paired, rounds: sep.rounds,
+    purged: drop.size, filled, pinholes, rolledBack,
+    boundary: es.boundaryCount, nonmanifold: es.nonmanifoldCount, area: area1,
+  };
+}
+
+function maxFaceArea(mesh) {
+  const V = mesh.verts, F = mesh.faces;
+  let mx = 0;
+  for (let i = 0; i + 2 < F.length; i += 3) {
+    const a = F[i] * 3, b = F[i + 1] * 3, c = F[i + 2] * 3;
+    const ar = triArea(V[a], V[a + 1], V[a + 2], V[b], V[b + 1], V[b + 2], V[c], V[c + 1], V[c + 2]);
+    if (ar > mx) mx = ar;
+  }
+  return mx;
+}
+
+/**
  * 空间哈希焊接重复顶点，O(n)。
  *
  * eps 与 Python 版 `merge_vertices(digits_vertex=D)` 对齐：

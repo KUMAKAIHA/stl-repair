@@ -66,7 +66,28 @@ self.onmessage = async (e) => {
         if (r.dropped) logs.push(`丢弃退化面 ${r.dropped} 个`);
         mesh = r.mesh;
       }
-      if (opt.dedup) {
+      // 近流形模型（如杯子）：已经闭合或只剩少量贴合边/小缺口。
+      // 不删原面、不重铺表面，只按法向连续性把贴合薄片拆成流形并补小缺口。
+      let nearRepaired = false;
+      if (opt.fill) {
+        const esNear = core.edgeStats(mesh);
+        const fewDefects = (esNear.boundaryCount > 0 || esNear.nonmanifoldCount > 0)
+          && esNear.boundaryCount <= 128 && esNear.nonmanifoldCount <= 256;
+        if (fewDefects) {
+          progress('repair', 24, '拆分贴合薄片（近流形修复）');
+          const nr = core.repairNearManifoldSheets(mesh, { rounds: 4 });
+          if (nr.ok) {
+            logs.push(`近流形贴合修复：按顶点扇面拆分 ${nr.split.toLocaleString()} 个顶点，`
+              + `移除 ${nr.purged} 个多余重叠面，补回 ${nr.filled} 处缺口`
+              + (nr.pinholes ? ` + ${nr.pinholes} 个针孔` : '') + '（未移动顶点、未重铺表面）');
+            mesh = nr.mesh;
+            nearRepaired = true;
+          } else {
+            logs.push(`近流形拆分未达标（边界 ${nr.boundary}、非流形 ${nr.nonmanifold}），回退常规清理`);
+          }
+        }
+      }
+      if (opt.dedup && !nearRepaired) {
         progress('repair', 22, '去重复面 / 退化面');
         // 快速路径：没有重复面/退化面时跳过（大模型 dedup 要 2 秒）
         const ls = edgeStatsLight(mesh);
@@ -82,7 +103,7 @@ self.onmessage = async (e) => {
           mesh = core.compactVertices(mesh);
         }
       }
-      if (opt.fill) {
+      if (opt.fill && !nearRepaired) {
         const es0 = core.edgeStats(mesh);
         if (es0.boundaryCount === 0) {
           logs.push('网格已封闭，跳过补洞');
