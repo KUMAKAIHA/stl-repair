@@ -33,6 +33,7 @@ const state = {
   basePositions: null,    // 服务端模式的未变换几何（供本地烘焙）
   origSize: null,         // {x,y,z} 未变换时的包围盒尺寸（mm），缩放基准
   origFile: null,         // origSize 属于哪个文件（换文件才重置面板）
+  epoch: 0,               // 每次换文件/模式递增；异步预览响应必须匹配，防旧任务回写
 };
 
 /* ================= 3D 场景 ================= */
@@ -75,6 +76,9 @@ controls.enableDamping = false;
 
 const material = new THREE.MeshStandardMaterial({
   color: 0x8fb4d8, metalness: .16, roughness: .48, side: THREE.DoubleSide,
+  // 非索引三角汤用 GPU 导数直接算平面法向；不再在主线程对几百万面
+  // 同步 computeVertexNormals（那会卡死数秒），同时保留清晰的网格面片感。
+  flatShading: true,
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
 });
 
@@ -161,7 +165,7 @@ function clearGroup(dispose = true) {
 function buildView(pos, boundaryPos) {
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geom.computeVertexNormals();
+  // flatShading=true 时由 WebGL 片元导数提供法向，无需 normal attribute。
   geom.computeBoundingBox();
   /*
    * 把几何居中到「包围盒中心 = 原点」。
@@ -337,6 +341,34 @@ function disposeEntry(entry) {
   entry.lines?.material?.dispose();
 }
 
+/** 统一复位模型/预览/变换状态。换文件、切模式都走这里，避免残留上一个模型的
+ * “修复后”按钮、几何缓存、基准尺寸或异步高模回写。 */
+function resetModelState() {
+  state.epoch++;
+  state.before = state.after = state.beforeDiag = state.afterDiag = null;
+  state.showAfter = false;
+  state.busy = false;
+  state.workerReady = false;
+  state.jobId = null;
+  state.basePositions = null;
+  state.origSize = null;
+  state.origFile = null;
+  state.xformPreview = false;
+  for (const k of Object.keys(state.built)) {
+    disposeEntry(state.built[k]);
+    delete state.built[k];
+  }
+  clearGroup(true);
+  setActiveView('before');
+  setRenderQuality(false);
+  $('#loadingModel')?.classList.add('hidden');
+  $('#resultCard')?.classList.add('hidden');
+  $('#resultBanner')?.classList.add('hidden');
+  $('#workspace')?.classList.add('hidden');
+  const meta = $('#fileMeta');
+  if (meta) { meta.textContent = ''; delete meta.dataset.baseText; }
+}
+
 /* ================= 工具 ================= */
 const fmtBytes = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB';
 const volStr = (v) => {
@@ -424,6 +456,7 @@ function ensureWorker() {
 
 function onWorkerMessage(e) {
   const m = e.data;
+  if (m.epoch !== undefined && m.epoch !== state.epoch) return;  // 旧文件的迟到消息
   if (m.type === 'progress') {
     setProgress(m.pct, m.detail || '计算中…');
   } else if (m.type === 'parsed') {
@@ -437,7 +470,9 @@ function onWorkerMessage(e) {
       state.before = { pos: m.pos, nFaces: m.nFaces };
       $('#workspace').classList.remove('hidden');
       $('#transformCard').classList.remove('hidden');
+      setActiveView('before');
       showTriangles(m.pos, null, 'before');
+      state.busy = false;
       hideProgress();
       const note = m.simplified
         ? `（预览降采样 ${m.nFaces.toLocaleString()} / ${m.fullFaces.toLocaleString()} 面）`
@@ -456,6 +491,7 @@ function onWorkerMessage(e) {
     state.workerReady = true;
     renderResult(m.diag, m.logs, m.advice);
     state.after = { pos: m.preview.pos, nFaces: m.preview.nFaces };
+    state.basePositions = m.preview.pos;
     setActiveView('after');                    // 按钮跟着切，别停在「修复前」
     showTriangles(m.preview.pos, null, 'after');
 
@@ -501,6 +537,7 @@ function onWorkerMessage(e) {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   } else if (m.type === 'error') {
+    if (m.epoch !== undefined && m.epoch !== state.epoch) return;
     hideProgress();
     alert('本地计算失败：' + m.message);
     state.busy = false;
@@ -598,18 +635,10 @@ async function handleFile(file) {
 
   state.fileName = file.name;
   state.fileSize = fmtBytes(file.size);
-  state.before = state.after = state.beforeDiag = state.afterDiag = null;
-  state.jobId = null;
-  // 换文件必须清掉几何缓存，否则会显示上一个模型的残留
-  for (const k of Object.keys(state.built)) {
-    disposeEntry(state.built[k]);
-    delete state.built[k];
-  }
-  $('#workspace').classList.add('hidden');
-  $('#resultCard').classList.add('hidden');
-  $('#resultBanner').classList.add('hidden');
+  // 换文件：视图按钮、几何缓存、基准尺寸、状态令牌全部复位。
+  resetModelState();
+  state.busy = true;       // 解析/首屏完成前不允许重复选文件或切模式
   $('#transformCard').classList.add('hidden');
-  state.xformPreview = false;
   $('#fileName').textContent = file.name;
   $('#fileMeta').textContent = fmtBytes(file.size);
   setProgress(4, '读取文件…');
@@ -628,7 +657,7 @@ async function handleFile(file) {
 async function handleLocalUpload(file) {
   const buf = await file.arrayBuffer();
   setProgress(10, '本地解析中（在浏览器 Worker 里跑，页面不会卡）…');
-  ensureWorker().postMessage({ type: 'parse', name: file.name, buffer: buf }, [buf]);
+  ensureWorker().postMessage({ type: 'parse', name: file.name, buffer: buf, epoch: state.epoch }, [buf]);
 }
 
 /**
@@ -642,6 +671,7 @@ async function handleLocalUpload(file) {
  */
 function handleServerUpload(file) {
   return new Promise((resolve) => {
+    const epoch = state.epoch;
     const fd = new FormData();
     fd.append('file', file);
 
@@ -669,9 +699,11 @@ function handleServerUpload(file) {
 
     xhr.onload = () => {
       clearInterval(parseTimer);
+      if (epoch !== state.epoch) return resolve(false);
       if (xhr.status !== 200) {
         let msg = xhr.statusText;
         try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (e) { }
+        state.busy = false;
         hideProgress();
         // 507 = 磁盘空间不足（服务端预判），提示要能让人知道下一步做什么
         if (xhr.status === 507) {
@@ -691,11 +723,13 @@ function handleServerUpload(file) {
         alert('返回数据解析失败');
         return resolve(false);
       }
-      finishServerUpload(meta).then(resolve);
+      finishServerUpload(meta, epoch).then(resolve);
     };
 
     xhr.onerror = () => {
       clearInterval(parseTimer);
+      if (epoch !== state.epoch) return resolve(false);
+      state.busy = false;
       hideProgress();
       alert('上传失败：网络错误');
       resolve(false);
@@ -707,7 +741,63 @@ function handleServerUpload(file) {
   });
 }
 
-async function finishServerUpload(meta) {
+async function fetchGeometryPayload(jobId, which, lod, epoch) {
+  const res = await fetch(`/api/geometry/${jobId}?which=${which}&lod=${lod}`);
+  if (!res.ok) throw new Error('geometry ' + res.status);
+  const buf = await res.arrayBuffer();
+  if (epoch !== state.epoch) return null;
+  const d = decodeGeometry(buf);
+  return { pos: d.pos, boundaryPos: d.lines, nFaces: d.pos.length / 9 };
+}
+
+function setPreviewNote(note) {
+  const el = $('#fileMeta');
+  if (!el) return;
+  const base = el.dataset.baseText || '';
+  el.textContent = base + (note || '');
+}
+
+/** 低模先到先显示；高模由后台异步拉取并准备，不阻塞首屏和按钮。
+ * 所有回调都校验 epoch，旧文件/旧模式的迟到响应直接丢弃。 */
+function scheduleFullPreview(which, jobId, epoch, shownFaces, totalFaces) {
+  if (!(totalFaces > shownFaces)) {
+    setPreviewNote(` · 预览 ${shownFaces.toLocaleString()} 面`);
+    return;
+  }
+  setPreviewNote(` · 快速预览 ${shownFaces.toLocaleString()} 面 · 后台细化高清预览…`);
+  (async () => {
+    // 先把控制权还给浏览器：低模已经画出来，按钮可点击、切换不卡。
+    await new Promise(r => setTimeout(r, 0));
+    if (epoch !== state.epoch) return;
+    try {
+      const full = await fetchGeometryPayload(jobId, which, 'full', epoch);
+      if (!full || epoch !== state.epoch) return;
+      if (!(full.nFaces > shownFaces)) {
+        setPreviewNote(` · 预览 ${full.nFaces.toLocaleString()} 面`);
+        return;
+      }
+      // 切到当前可见视图时才构建并替换；若用户已切到另一个视图，只更新缓存。
+      const visible = state.showAfter ? 'after' : 'before';
+      state[which] = full;
+      if (visible === which) {
+        await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+        if (epoch !== state.epoch) return;
+        // 等下一帧期间用户可能切走；再次确认仍看该视图，绝不把另一视图覆盖掉。
+        if ((state.showAfter ? 'after' : 'before') === which) {
+          state.basePositions = full.pos;
+          showTriangles(full.pos, full.boundaryPos, which, true);
+        }
+      }
+      setPreviewNote(` · 预览 ${full.nFaces.toLocaleString()} 面` + (full.nFaces < totalFaces ? '（预览降采样）' : ''));
+    } catch (e) {
+      console.warn('hq preview failed', e);
+      if (epoch === state.epoch) setPreviewNote(` · 快速预览 ${shownFaces.toLocaleString()} 面`);
+    }
+  })();
+}
+
+async function finishServerUpload(meta, epoch = state.epoch) {
+  if (epoch !== state.epoch) return false;
   state.jobId = meta.id;
   state.beforeDiag = meta.before;
   $('#statsBefore').innerHTML = statRows(meta.before);
@@ -715,27 +805,31 @@ async function finishServerUpload(meta) {
   $('#workspace').classList.remove('hidden');
   $('#transformCard').classList.remove('hidden');
   const shallow = meta.before && meta.before.shallow ? ' · 快速诊断' : '';
-  $('#fileMeta').textContent = `${fmtBytes(meta.size)} · ${meta.format} · ${meta.before.faces.toLocaleString()} 面${shallow}`;
+  const metaEl = $('#fileMeta');
+  metaEl.dataset.baseText = `${fmtBytes(meta.size)} · ${meta.format} · ${meta.before.faces.toLocaleString()} 面${shallow}`;
+  metaEl.textContent = metaEl.dataset.baseText;
 
-  setProgress(75, '加载预览…');
+  setProgress(75, '加载快速预览…');
   try {
-    const res = await fetch(`/api/geometry/${meta.id}?which=before`);
-    if (!res.ok) throw new Error('geometry ' + res.status);
-    const buf = await res.arrayBuffer();
-    const { pos } = decodeGeometry(buf);
-    const nf = pos.length / 9;
-    const bnd = decodeBoundary(buf);
-    state.before = { pos, nFaces: nf, boundaryPos: bnd };
-    state.basePositions = pos;      // 供本地烘焙
-    showTriangles(pos, bnd, 'before');
-    if (nf < state.beforeDiag.faces) {
-      $('#fileMeta').textContent += ` · 预览 ${nf.toLocaleString()} 面`;
-    }
+    const low = await fetchGeometryPayload(meta.id, 'before', 'low', epoch);
+    if (!low || epoch !== state.epoch) return false;
+    state.before = low;
+    state.basePositions = low.pos;      // 供本地烘焙
+    setActiveView('before');
+    showTriangles(low.pos, low.boundaryPos, 'before');
+    state.busy = false;
+    hideProgress();
+    $('#workspace').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    scheduleFullPreview('before', meta.id, epoch, low.nFaces, meta.before.faces);
   } catch (e) {
     console.warn('preview failed', e);
+    if (epoch === state.epoch) {
+      state.busy = false;
+      hideProgress();
+      alert('预览加载失败：' + e.message);
+    }
+    return false;
   }
-  hideProgress();
-  $('#workspace').scrollIntoView({ behavior: 'smooth', block: 'start' });
   return true;
 }
 
@@ -763,6 +857,7 @@ async function runRepair() {
   if (state.busy) return;
   if (!state.before) { alert('请先选择模型'); return; }
   state.busy = true;
+  const epoch = state.epoch;
   const btn = $('#btnRepair');
   btn.disabled = true;
   btn.textContent = '修复中…';
@@ -773,6 +868,7 @@ async function runRepair() {
     btn.textContent = '本地计算中…';
     ensureWorker().postMessage({
       type: 'repair',
+      epoch,
       options: {
         weld: true,
         dedup: $('#oClean').checked,
@@ -803,6 +899,7 @@ const SERVER_STAGES = {
 
 async function runServerRepair() {
   const btn = $('#btnRepair');
+  const epoch = state.epoch;
   setProgress(18, '提交修复任务…');
 
   try {
@@ -855,18 +952,31 @@ async function runServerRepair() {
     state.busy = false;
     btn.disabled = false;
     btn.textContent = '开始修复';
-    setProgress(94, '修复完成 · 正在生成预览（大模型需 20 秒左右）…');
+    if (epoch !== state.epoch) return;
+    setProgress(94, '修复完成 · 正在加载修复后快速预览…');
 
-    const res2 = await fetch(`/api/geometry/${state.jobId}?which=after`);
-    if (res2.ok) {
-      const buf = await res2.arrayBuffer();
-      const { pos } = decodeGeometry(buf);
-      const bnd2 = decodeBoundary(buf);
-      state.after = { pos, nFaces: pos.length / 9, boundaryPos: bnd2 };
-      state.basePositions = pos;    // 供本地烘焙
-      setActiveView('after');
-      showTriangles(pos, bnd2, 'after');
+    try {
+      // 先拿低模让结果立刻可见，再后台升级高清预览；按钮此时已经恢复。
+      let geo = null;
+      try {
+        geo = await fetchGeometryPayload(state.jobId, 'after', 'low', epoch);
+      } catch (eLow) {
+        console.warn('low after preview failed, fallback full', eLow);
+      }
+      if (!geo && epoch === state.epoch) {
+        geo = await fetchGeometryPayload(state.jobId, 'after', 'full', epoch);
+      }
+      if (geo && epoch === state.epoch) {
+        state.after = geo;
+        state.basePositions = geo.pos;    // 供本地烘焙
+        setActiveView('after');
+        showTriangles(geo.pos, geo.boundaryPos, 'after', true);
+        scheduleFullPreview('after', state.jobId, epoch, geo.nFaces, final.after.faces);
+      }
+    } catch (ePreview) {
+      console.warn('after preview failed', ePreview);
     }
+    if (epoch !== state.epoch) return;
 
     // 日志单独取（status 响应可能不带）
     try {
@@ -1589,13 +1699,10 @@ $$('#modeSwitch button').forEach(btn => btn.addEventListener('click', async () =
   const mode = btn.dataset.mode;
   if (mode === state.mode) return;
   applyMode(mode);
-  // 切换模式后清空当前结果（两种模式的数据源不同）
+  // 切换模式后彻底清空模型、结果、缓存、按钮和异步任务令牌（两种模式数据源不同）
   if (state.fileName) {
-    $('#workspace').classList.add('hidden');
-    $('#resultCard').classList.add('hidden');
-    $('#resultBanner').classList.add('hidden');
-    state.before = state.after = state.beforeDiag = state.afterDiag = null;
-    state.jobId = null;
+    resetModelState();
+    $('#transformCard').classList.add('hidden');
     hideProgress();
   }
 }));

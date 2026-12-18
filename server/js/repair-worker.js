@@ -1,0 +1,352 @@
+/**
+ * 修复 Worker：把解析 + 修复全部放到后台线程，主线程不卡。
+ *
+ * 消息协议：
+ *   → { type: 'parse', name, buffer }
+ *   ← { type: 'progress', stage, pct, detail }
+ *   ← { type: 'parsed', verts, faces, stats, diag, boundary }
+ *   → { type: 'repair', options }
+ *   ← { type: 'repaired', verts, faces, diag, logs }
+ *   ← { type: 'error', message }
+ */
+import * as core from './meshcore.js';
+import { parseMeshFile } from './meshparse.js';
+
+let current = null;
+// 变换预览烘焙结果缓存：{ mesh, transform }
+// 导出直接复用，保证预览与导出逐位一致
+let xformCache = null;   // { verts, faces }
+let reqEpoch = 0;
+
+const post = (msg) => self.postMessage({ ...msg, epoch: reqEpoch });
+const progress = (stage, pct, detail) => post({ type: 'progress', stage, pct, detail });
+
+function transferable(mesh) {
+  return [mesh.verts.buffer, mesh.faces.buffer];
+}
+
+self.onmessage = async (e) => {
+  const msg = e.data;
+  try {
+    if (msg.type === 'parse') {
+      reqEpoch = msg.epoch ?? 0;
+      progress('parse', 5, '读取文件');
+      const parsed = parseMeshFile(msg.name, msg.buffer, (stage, a, b) => {
+        progress('parse', 25, `${stage} ${a?.toLocaleString?.() ?? ''} ${b?.toLocaleString?.() ?? ''}`);
+      });
+      let mesh = parsed.mesh;
+
+      progress('parse', 55, '焊接顶点');
+      const w = core.weld(mesh);
+      mesh = w.mesh;
+      current = mesh;
+
+      progress('parse', 75, '诊断中');
+      const diag = core.diagnose(mesh);
+      const boundary = core.boundaryDiagnosis(mesh);
+
+      post({
+        type: 'parsed', format: parsed.format, stats: parsed.stats,
+        merged: w.merged, dropped: w.dropped,
+        diag, boundary, nFaces: mesh.faces.length / 3,
+      });
+      // 主线程要渲染，这里发预览几何（大模型自动降采样）
+      const prev = buildPreview(mesh);
+      post({ type: 'preview', which: 'before', ...prev }, [prev.pos.buffer]);
+
+    } else if (msg.type === 'repair') {
+      if (msg.epoch !== undefined) reqEpoch = msg.epoch;
+      if (!current) throw new Error('没有已加载的网格');
+      const opt = msg.options || {};
+      const logs = [];
+      let mesh = current;
+      const t0 = performance.now();
+
+      if (opt.weld) {
+        progress('repair', 10, '焊接顶点');
+        const r = core.weld(mesh);
+        if (r.merged) logs.push(`合并重复顶点 ${r.merged.toLocaleString()} 个`);
+        if (r.dropped) logs.push(`丢弃退化面 ${r.dropped} 个`);
+        mesh = r.mesh;
+      }
+      // 近流形模型（如杯子）：已经闭合或只剩少量贴合边/小缺口。
+      // 不删原面、不重铺表面，只按法向连续性把贴合薄片拆成流形并补小缺口。
+      let nearRepaired = false;
+      if (opt.fill) {
+        const esNear = core.edgeStats(mesh);
+        // 只按「是否有缺陷 + 本地算力规模」决定是否尝试候选；
+        // 不按边界/非流形数量设 128/256 之类的路线阈值。能否采用由
+        // repairNearManifoldSheets 内部的几何验收（水密/流形/面积/最大面）决定。
+        const nfNear = mesh.faces.length / 3 | 0;
+        const fewDefects = (esNear.boundaryCount > 0 || esNear.nonmanifoldCount > 0)
+          && nfNear <= 1_500_000;
+        if (fewDefects) {
+          progress('repair', 24, '拆分贴合薄片（近流形修复）');
+          const nr = core.repairNearManifoldSheets(mesh, { rounds: 4 });
+          if (nr.ok) {
+            logs.push(`近流形贴合修复：按顶点扇面拆分 ${nr.split.toLocaleString()} 个顶点，`
+              + `移除 ${nr.purged} 个多余重叠面，补回 ${nr.filled} 处缺口`
+              + (nr.pinholes ? ` + ${nr.pinholes} 个针孔` : '') + '（未移动顶点、未重铺表面）');
+            mesh = nr.mesh;
+            nearRepaired = true;
+          } else {
+            logs.push(`近流形拆分未达标（边界 ${nr.boundary}、非流形 ${nr.nonmanifold}），回退常规清理`);
+          }
+        }
+      }
+      if (opt.dedup && !nearRepaired) {
+        progress('repair', 22, '去重复面 / 退化面');
+        // 快速路径：没有重复面/退化面时跳过（大模型 dedup 要 2 秒）
+        const ls = edgeStatsLight(mesh);
+        if (ls.dup === 0 && ls.degen === 0) {
+          logs.push('无重复面/退化面，跳过清理');
+        } else {
+          let r = core.removeDuplicateFaces(mesh);
+          if (r.removed) logs.push(`移除重复面 ${r.removed.toLocaleString()} 个`);
+          mesh = r.mesh;
+          r = core.removeDegenerate(mesh);
+          if (r.removed) logs.push(`移除退化面 ${r.removed.toLocaleString()} 个`);
+          mesh = r.mesh;
+          mesh = core.compactVertices(mesh);
+        }
+      }
+      if (opt.fill && !nearRepaired) {
+        const es0 = core.edgeStats(mesh);
+        if (es0.boundaryCount === 0) {
+          logs.push('网格已封闭，跳过补洞');
+        } else {
+          if (opt.bodies) {
+            // 先清掉独立的零厚度草图残片/极小碎片，避免补洞把它们也封成壳体。
+            const rd = core.filterComponents(mesh, { minFaceRatio: 0.001, removePlanar: true });
+            if (rd.removed) {
+              logs.push(`预清理独立碎片壳体 ${rd.removed} 个（含零厚度残片）`);
+              mesh = core.compactVertices(rd.mesh);
+            }
+          }
+          progress('repair', 35, '拆分分叉顶点');
+          const rs = core.splitNonManifoldVertices(mesh);
+          if (rs.split) logs.push(`拆分分叉顶点 ${rs.split.toLocaleString()} 个`);
+          mesh = rs.mesh;
+
+          progress('repair', 41, '缝合零面积裂口');
+          const rz = core.stitchSlitLoops(mesh);
+          if (rz.snapped) {
+            logs.push(`缝合裂口：合并 ${rz.snapped} 处近重合边界顶点（${rz.loops} 个退化环，移除 ${rz.droppedFaces} 个零面积面）`);
+            mesh = rz.mesh;
+          }
+
+          progress('repair', 45, '补洞');
+          for (let i = 0; i < 3; i++) {
+            const r = core.fillHoles(mesh, { maxEdges: 100000 });
+            if (r.rolledBack) { logs.push('补洞结果变差，已回滚'); break; }
+            if (r.filled === 0 && r.pinholes === 0) break;
+            mesh = r.mesh;
+            logs.push(`补洞第 ${i + 1} 轮：${r.filled} 个大洞 + ${r.pinholes} 个针孔`);
+          }
+        }
+      }
+      if (opt.normals) {
+        progress('repair', 62, '统一法向');
+        // 快速路径：已水密且体积为正，说明朝向已经正确，不必做 O(n log n) 的 BFS
+        const es = core.edgeStats(mesh);
+        const vol = core.volume(mesh);
+        if (es.boundaryCount === 0 && es.nonmanifoldCount === 0 && vol > 0) {
+          logs.push('法向已正确（水密且体积为正），跳过朝向一致化');
+        } else {
+          let r = core.reorientCoherently(mesh);
+          if (r.flippedFaces) logs.push(`朝向一致化：翻正 ${r.flippedFaces.toLocaleString()} 个面`);
+          mesh = r.mesh;
+          r = core.fixNormals(mesh);
+          if (r.flippedComps) logs.push(`按壳体翻正 ${r.flippedComps} 个壳体`);
+          mesh = r.mesh;
+        }
+      }
+      if (opt.bodies) {
+        progress('repair', 78, '清理碎片壳体');
+        const r = core.filterComponents(mesh, {
+          keepLargestOnly: !!opt.largest,
+          minFaceRatio: 0.001,
+        });
+        if (r.removed) logs.push(`移除 ${r.removed} 个碎片壳体`);
+        mesh = r.mesh;
+        mesh = core.compactVertices(mesh);
+      }
+
+      progress('repair', 88, '最终诊断');
+      const diag = core.diagnose(mesh);
+      current = mesh;
+
+      /*
+       * 碎裂几何诊断：本地模式没有体素重建能力，只给出建议让用户
+       * 切到服务器模式处理（体素重建会磨平细节，不该自动做）。
+       */
+      let advice = null;
+      // diagnose() 返回的字段是下划线命名
+      const bnd = diag.boundary_edges || 0;
+      const nm = diag.nonmanifold_edges || 0;
+      const parts = diag.bodies || 1;
+      if ((bnd > 0 || nm > 0) && (parts > 8 || nm > Math.max(200, diag.faces / 2000))) {
+        advice = {
+          kind: 'voxel_suggest',
+          parts, nonmanifold: nm, boundary: bnd,
+          message:
+            `该模型碎裂严重（${parts} 个碎片、${nm} 条非流形边），` +
+            `浏览器端补洞无法封闭。可切到「服务器模式」并勾选「体素重建」再修一次` +
+            ` —— 注意它会磨平曲面细节（锐边、铭文、薄壁会变圆钝）。`,
+        };
+        logs.push('已生成体素重建建议（本地模式不支持，需切换到服务器模式）');
+      }
+
+      const prev = buildPreview(mesh);
+      const stl = exportSTLBytes(mesh);
+      logs.push(`完成，用时 ${((performance.now() - t0) / 1000).toFixed(1)}s`);
+
+      post({
+        type: 'repaired', diag, logs, advice,
+        nFaces: mesh.faces.length / 3,
+        preview: prev,
+        stlBytes: stl.byteLength,
+        stl,
+      }, [prev.pos.buffer, stl.buffer]);
+
+    } else if (msg.type === 'exportObj') {
+      if (!current) throw new Error('没有网格');
+      const mesh = xformCache?.mesh
+        ? xformCache.mesh
+        : (msg.transform ? core.transformMesh(current, msg.transform) : current);
+      const blob = core.exportOBJ(mesh);
+      post({ type: 'objBlob', blob, transformed: !!msg.transform });
+
+    } else if (msg.type === 'transformPreview') {
+      /*
+       * 预览用 transformMesh 烘焙，并把结果缓存到 xformCache。
+       *
+       * 关键：导出（exportStl/exportObj）优先复用这份缓存，
+       * 保证「看到的」与「导出的」是**同一份顶点数据**，
+       * 不会因为两次独立计算（迭代有多解）而产生差异。
+       */
+      if (!current) throw new Error('没有网格');
+      const mesh = msg.transform
+        ? core.transformMesh(current, msg.transform)
+        : current;
+      xformCache = { mesh, transform: msg.transform || null };
+      const prev = buildPreview(mesh);
+      post({ type: 'transformPreview', ...prev }, [prev.pos.buffer]);
+
+    } else if (msg.type === 'exportStl') {
+      // 按当前 XYZ 变换导出 STL（本地模式不下发几何，全部在 Worker 里算）
+      if (!current) throw new Error('没有网格');
+      // 优先复用预览烘焙结果（同一份顶点 → 预览与导出必然一致）
+      const mesh = xformCache?.mesh
+        ? xformCache.mesh
+        : (msg.transform ? core.transformMesh(current, msg.transform) : current);
+      const bytes = exportSTLBytes(mesh);
+      post({ type: 'stlBlob', bytes, transformed: !!msg.transform }, [bytes.buffer]);
+
+
+    } else if (msg.type === 'preview') {
+      // 生成预览用几何（顶点坐标 float32 交错数组）
+      if (!current) throw new Error('没有网格');
+      const mesh = msg.which === 'fixed' && msg.mesh ? msg.mesh : current;
+      post({ type: 'preview', ...buildPreview(mesh) });
+    }
+  } catch (err) {
+    post({ type: 'error', message: String(err && err.message || err) });
+  }
+};
+
+function exportSTLBytes(mesh) {
+  // 复用 meshcore 的实现（返回 Blob，这里转成 Uint8Array 以便 transfer）
+  const nf = mesh.faces.length / 3 | 0;
+  const buf = new ArrayBuffer(84 + nf * 50);
+  const dv = new DataView(buf);
+  const head = new TextEncoder().encode('STL repair (browser)');
+  new Uint8Array(buf, 0, head.length).set(head);
+  dv.setUint32(80, nf, true);
+  const v = mesh.verts, f = mesh.faces;
+  let o = 84;
+  for (let i = 0; i < nf; i++) {
+    const a = f[i * 3] * 3, b = f[i * 3 + 1] * 3, c = f[i * 3 + 2] * 3;
+    const ux = v[b] - v[a], uy = v[b + 1] - v[a + 1], uz = v[b + 2] - v[a + 2];
+    const wx = v[c] - v[a], wy = v[c + 1] - v[a + 1], wz = v[c + 2] - v[a + 2];
+    const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    dv.setFloat32(o, nx / len, true); dv.setFloat32(o + 4, ny / len, true);
+    dv.setFloat32(o + 8, nz / len, true);
+    o += 12;
+    for (const base of [a, b, c]) {
+      dv.setFloat32(o, v[base], true);
+      dv.setFloat32(o + 4, v[base + 1], true);
+      dv.setFloat32(o + 8, v[base + 2], true);
+      o += 12;
+    }
+    dv.setUint16(o, 0, true); o += 2;
+  }
+  return new Uint8Array(buf);
+}
+
+function buildPreview(mesh) {
+  // 预览面数上限。
+  // 早先设 80 万，老虎躺（192 万面）会被抽到 95 万，浮雕纹路明显变糊、
+  // 用户反馈"预览很粗糙"——其实是降采样造成的，不是模型或修复的问题。
+  // 实测 200 万面直接渲染不卡（首帧约 2~3 秒），所以把上限提到 200 万；
+  // 只有超过 200 万的超大模型才抽稀，避免主线程卡死。
+  const PREVIEW_LIMIT = 2000000;
+  let mm = mesh;
+  const nf0 = mesh.faces.length / 3 | 0;
+  let simplified = false;
+  if (nf0 > PREVIEW_LIMIT) {
+    try {
+      mm = core.clusterDecimate(mesh, PREVIEW_LIMIT);
+      simplified = true;
+    } catch (e) {
+      mm = mesh;
+    }
+  }
+  const v = mm.verts, f = mm.faces;
+  const nf = f.length / 3 | 0;
+  const pos = new Float32Array(nf * 9);
+  for (let i = 0; i < nf; i++) {
+    const a = f[i * 3] * 3, b = f[i * 3 + 1] * 3, c = f[i * 3 + 2] * 3;
+    const o = i * 9;
+    pos[o] = v[a]; pos[o + 1] = v[a + 1]; pos[o + 2] = v[a + 2];
+    pos[o + 3] = v[b]; pos[o + 4] = v[b + 1]; pos[o + 5] = v[b + 2];
+    pos[o + 6] = v[c]; pos[o + 7] = v[c + 1]; pos[o + 8] = v[c + 2];
+  }
+  return { pos, nFaces: nf, fullFaces: nf0, simplified };
+}
+
+/** 轻量检查：有无重复面 / 退化面（一次遍历，不建额外大数组） */
+function edgeStatsLight(mesh) {
+  const { verts, faces } = mesh;
+  const nf = faces.length / 3 | 0;
+  // 退化面
+  let degen = 0;
+  const ext = core.bbox(mesh);
+  const diag = Math.hypot(ext[0], ext[1], ext[2]);
+  const eps = Math.max(diag * diag * 1e-20, 1e-24);
+  for (let f = 0; f < nf; f++) {
+    const a = faces[f * 3] * 3, b = faces[f * 3 + 1] * 3, c = faces[f * 3 + 2] * 3;
+    const ux = verts[b] - verts[a], uy = verts[b + 1] - verts[a + 1], uz = verts[b + 2] - verts[a + 2];
+    const wx = verts[c] - verts[a], wy = verts[c + 1] - verts[a + 1], wz = verts[c + 2] - verts[a + 2];
+    const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    if (0.5 * Math.hypot(nx, ny, nz) < eps) degen++;
+  }
+  // 重复面（排序后相邻比较）
+  const P26 = 67108864;
+  const ka = new Float64Array(nf), kb = new Uint32Array(nf);
+  for (let f = 0; f < nf; f++) {
+    let a = faces[f * 3], b = faces[f * 3 + 1], c = faces[f * 3 + 2], t;
+    if (a > b) { t = a; a = b; b = t; }
+    if (b > c) { t = b; b = c; c = t; }
+    if (a > b) { t = a; a = b; b = t; }
+    ka[f] = a * P26 + b; kb[f] = c;
+  }
+  const idx = Array.from({ length: nf }, (_, i) => i);
+  idx.sort((i, j) => (ka[i] - ka[j]) || (kb[i] - kb[j]));
+  let dup = 0;
+  for (let i = 1; i < nf; i++) {
+    if (ka[idx[i]] === ka[idx[i - 1]] && kb[idx[i]] === kb[idx[i - 1]]) dup++;
+  }
+  return { dup, degen };
+}

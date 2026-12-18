@@ -16,8 +16,9 @@ let current = null;
 // 变换预览烘焙结果缓存：{ mesh, transform }
 // 导出直接复用，保证预览与导出逐位一致
 let xformCache = null;   // { verts, faces }
+let reqEpoch = 0;
 
-const post = (msg) => self.postMessage(msg);
+const post = (msg) => self.postMessage({ ...msg, epoch: reqEpoch });
 const progress = (stage, pct, detail) => post({ type: 'progress', stage, pct, detail });
 
 function transferable(mesh) {
@@ -28,6 +29,7 @@ self.onmessage = async (e) => {
   const msg = e.data;
   try {
     if (msg.type === 'parse') {
+      reqEpoch = msg.epoch ?? 0;
       progress('parse', 5, '读取文件');
       const parsed = parseMeshFile(msg.name, msg.buffer, (stage, a, b) => {
         progress('parse', 25, `${stage} ${a?.toLocaleString?.() ?? ''} ${b?.toLocaleString?.() ?? ''}`);
@@ -53,6 +55,7 @@ self.onmessage = async (e) => {
       post({ type: 'preview', which: 'before', ...prev }, [prev.pos.buffer]);
 
     } else if (msg.type === 'repair') {
+      if (msg.epoch !== undefined) reqEpoch = msg.epoch;
       if (!current) throw new Error('没有已加载的网格');
       const opt = msg.options || {};
       const logs = [];

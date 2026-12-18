@@ -507,10 +507,61 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
         fast_score_value = 1e9
         fast_gate_ok = False
         fast_rep_value = None
+        # 与浏览器本地模式同源：服务器内置 Node 直接运行同一份 repair-worker.js。
+        # 对每个本地规模范围内的模型都先生成该候选，它是服务器严格超集保证的基线。
+        def _js_local_candidate(src):
+            import os as _os, subprocess as _sp, tempfile
+            node = "/usr/local/bin/node" if _os.path.exists("/usr/local/bin/node") else "/usr/bin/node"
+            cli = "/app/js/repair_cli.mjs"
+            if not (_os.path.exists(node) and _os.path.exists(cli)):
+                return None
+            if len(src.faces) > 1_500_000:
+                return None
+            ip = op = None
+            try:
+                fd, ip = tempfile.mkstemp(suffix=".stl", prefix="jslocal_in_"); _os.close(fd)
+                fd, op = tempfile.mkstemp(suffix=".stl", prefix="jslocal_out_"); _os.close(fd)
+                with open(ip, "wb") as fh:
+                    fh.write(trimesh.exchange.stl.export_stl(src))
+                t0 = time.time()
+                cp = _sp.run([node, cli, ip, op], capture_output=True, text=True, timeout=180)
+                if cp.returncode != 0:
+                    log(f"本地同源worker候选未生成：{cp.stderr.strip()[-160:]}")
+                    return None
+                out = trimesh.load(op, filetype="stl", process=True, force="mesh")
+                log(f"本地同源worker候选：{len(out.faces):,} 面（{time.time()-t0:.1f}s）")
+                return out
+            except Exception as exc:
+                log(f"本地同源worker候选跳过：{type(exc).__name__}: {exc}")
+                return None
+            finally:
+                for p in (ip, op):
+                    try:
+                        if p: _os.unlink(p)
+                    except Exception:
+                        pass
         staged_candidate = None
         staged_score_value = 1e9
         staged_gate_ok = False
         staged_rep_value = None
+        js_candidate = None
+        js_score_value = 1e9
+        js_gate_ok = False
+        js_rep_value = None
+        # 始终先运行本地同源 worker 候选（规模在本地可处理范围内）。
+        js_candidate = _js_local_candidate(before)
+        if js_candidate is not None:
+            js_rep_value = ge.geometry_report(js_candidate)
+            _jg, _ = ge.geometry_gate(base_rep, js_rep_value)
+            js_gate_ok = bool(_jg)
+            js_score_value = ge.geometry_score(base_rep, js_rep_value) if js_gate_ok else 1e9
+            log(f"本地同源worker几何：闭合={js_rep_value['closed']}，评分={js_score_value:.6f}")
+            # 本地已接近完美：直接返回同源结果，服务器零质量回退且不必再跑重型算法。
+            if js_rep_value["closed"] and js_gate_ok and js_score_value <= 0.002:
+                log(f"服务器采用本地同源worker结果：评分 {js_score_value:.6f} <= 0.002")
+                return {"before": before, "mesh": js_candidate,
+                        "meta": {"faces": len(js_candidate.faces), "area": js_rep_value["area"],
+                                 "max_face": js_rep_value["maxFace"], "path": "local_shared_worker"}}
         if (not base_rep["closed"]) and len(before.faces) <= SMART_MAX_FACES:
             try:
                 import pymeshfix
@@ -530,8 +581,20 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
                 log(f"几何快速候选 meshfix_direct：闭合={fast_rep['closed']}，"
                     f"评分={fast_score:.3f}（{time.time() - t_fast:.1f}s）")
                 if fast_rep["closed"] and fast_gate and fast_score <= 0.40:
-                    log(f"几何快速通道采用直接候选：评分 {fast_score:.3f} <= 0.40，"
-                        "跳过重型本地候选；服务器只做必要的局部修复")
+                    _fc = [("meshfix_direct", fast_out)]
+                    if js_candidate is not None and js_gate_ok:
+                        _fc.append(("local_shared_worker", js_candidate))
+                    jarb = ge.arbitrate_candidates(before, _fc)
+                    for d in jarb["decisions"]:
+                        if d["name"] != "original":
+                            log(f"快速候选仲裁 {d['name']}：采用={d['accepted']}，评分={d.get('score',0):.6f}")
+                    if jarb["mesh"] is js_candidate and js_candidate is not None:
+                        rr = jarb["report"]
+                        log(f"几何快速通道采用本地同源worker候选：评分 {jarb['score']:.6f}")
+                        return {"before": before, "mesh": js_candidate,
+                                "meta": {"faces": len(js_candidate.faces), "area": rr["area"],
+                                         "max_face": rr["maxFace"], "path": "local_shared_worker"}}
+                    log(f"几何快速通道采用MeshFix直接候选：评分 {fast_score:.3f} <= 0.40")
                     return {"before": before, "mesh": fast_out,
                             "meta": {"faces": len(fast_out.faces), "area": fast_rep["area"],
                                      "max_face": fast_rep["maxFace"],
@@ -569,9 +632,11 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
                 log(f"重型候选 meshfix_limited_then_repair：{len(staged_out.faces):,} 面，"
                     f"闭合={staged_rep['closed']}，评分={staged_score:.3f}"
                     f"（{time.time() - t_st:.1f}s）")
-                early_arb = ge.arbitrate_candidates(
-                    before, [("meshfix_direct", fast_candidate),
-                             ("meshfix_limited_then_repair", staged_candidate)])
+                _early = [("meshfix_direct", fast_candidate),
+                          ("meshfix_limited_then_repair", staged_candidate)]
+                if js_candidate is not None and js_gate_ok:
+                    _early.append(("local_shared_worker", js_candidate))
+                early_arb = ge.arbitrate_candidates(before, _early)
                 er = early_arb["report"]
                 if er["closed"] and early_arb["score"] <= 0.90:
                     for d in early_arb["decisions"]:
@@ -623,6 +688,8 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
         # ---- 服务器重型候选：本地失败/保真不足时才生成，统一由几何评分仲裁 ----
         base_rep = ge.geometry_report(before)
         candidates = []
+        if js_candidate is not None and js_gate_ok:
+            candidates.append(("local_shared_worker", js_candidate))
         local_score = None
         if local_out is not None:
             lr = ge.geometry_report(local_out)

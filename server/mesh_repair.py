@@ -1084,6 +1084,58 @@ def _native_preload_stl(path: str, target_faces: int, log: Callable[[str], None]
                 pass
 
 
+def _container_mem_limit_gb() -> float:
+    """返回本进程所属 cgroup 的内存上限（GB）；用于避免低内存生产容器执行
+    只有高内存测试机才能承受的 MeshLab 原生全量载入。"""
+    for p in ("/sys/fs/cgroup/memory.max",
+              "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            txt = open(p).read().strip()
+            if txt and txt != "max":
+                v = int(txt) / (1024 ** 3)
+                if 0.1 < v < 4096:
+                    return v
+        except Exception:
+            pass
+    try:
+        import os as _os
+        return _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
+    except Exception:
+        return 0.0
+
+
+def _native_preload_allowed(raw_faces: int, limit_gb: Optional[float] = None) -> tuple[bool, float, float, str]:
+    """是否可用 MeshLab 原生直读，按「模型规模估算需求 vs 容器可用上限」自动决策。
+
+    2026-12-18 隔离标定：原始 10,227,150 三角面/511MB 在 12GiB 容器完成修复，
+    峰值约 9.2GiB；9GiB 生产容器不足。估算模型 = overhead + GB_per_Mface * 面数/1e6，
+    默认留 0.4GiB 容器余量。全部参数可用环境变量覆盖；也可显式 on/off：
+      STLREPAIR_NATIVE_PRELOAD=auto|on|off
+      STLREPAIR_NATIVE_GB_PER_MFACE=0.95
+      STLREPAIR_NATIVE_OVERHEAD_GB=1.7
+      STLREPAIR_NATIVE_RESERVE_GB=0.4
+    """
+    import os as _os
+    mode = str(_os.environ.get("STLREPAIR_NATIVE_PRELOAD", "auto")).strip().lower()
+    if mode in ("0", "off", "false", "disable", "disabled", "no"):
+        return False, 0.0, 0.0, "配置禁用"
+    try:
+        per = float(_os.environ.get("STLREPAIR_NATIVE_GB_PER_MFACE", "0.95"))
+        overhead = float(_os.environ.get("STLREPAIR_NATIVE_OVERHEAD_GB", "1.7"))
+        reserve = float(_os.environ.get("STLREPAIR_NATIVE_RESERVE_GB", "0.4"))
+    except Exception:
+        per, overhead, reserve = 0.95, 1.7, 0.4
+    if limit_gb is None:
+        limit_gb = _container_mem_limit_gb()
+    required = overhead + max(0, int(raw_faces)) / 1e6 * per
+    usable = max(0.0, float(limit_gb) - reserve)
+    if mode in ("1", "on", "true", "force", "enable", "enabled", "yes"):
+        return True, required, usable, "配置强制启用"
+    # 运行中定时读取 cgroup 上限；若检测不到上限则按不安全处理。
+    ok = usable > 0 and required <= usable
+    return ok, required, usable, ("自动预算允许" if ok else "自动预算不足")
+
+
 def _ml_filter(mesh: trimesh.Trimesh, name: str, **kw) -> trimesh.Trimesh:
     # 全局串行：pymeshlab 的多线程调用会 segfault（libfilter_meshing.so）
     with _MESHLAB_LOCK:
@@ -2503,9 +2555,10 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     # 千万面级：Python 读取整份三角汤前，先用 MeshLab 原生直读+保拓扑减面。
     # 只在已知二进制 STL 面数 > 600 万且预算给出目标时启用；中小模型完全不变。
     _use_native = False
-    # 2026-12-18 千万面实测：pymeshlab 直接载入 900 万+面/511MB 会耗尽主机内存，
-    # 造成 API/SSH 短暂失联。该原生捷径在完成独立子进程限额/流式解析前禁用。
-    if False and HAS_MESHLAB and path.lower().endswith(".stl") and _pre_cap > 0:
+    # 202 隔离测试（容器12GiB）实测：9,578,512 面/511MB 原生直读峰值约9.2GiB，
+    # 175.6s 修复为2,078,756面水密球。生产211容器只有9GiB，直接启用会OOM，
+    # 因此必须按本进程 cgroup 上限准入：>=11GiB才允许原生直读超600万面。
+    if HAS_MESHLAB and path.lower().endswith(".stl") and _pre_cap > 0:
         try:
             with open(path, "rb") as _hf:
                 _head = _hf.read(84)
@@ -2515,11 +2568,23 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
                 if _nraw > 6_000_000 and _size_raw == 84 + 50 * _nraw:
                     _target = min(int(_pre_cap), MAX_REPAIR_FACES)
                     if _nraw > _target:
+                        _limit_gb = _container_mem_limit_gb()
+                        _ok, _need_gb, _usable_gb, _why = _native_preload_allowed(_nraw, _limit_gb)
+                        if not _ok:
+                            log(f"特大 STL {_nraw:,} 面；原生直读预算 {_need_gb:.2f}GB > "
+                                f"可用 {_usable_gb:.2f}GB（容器上限 {_limit_gb:.1f}GB，{_why}），"
+                                "拒绝在低内存容器全量载入以免拖垮主机")
+                            raise RepairError(
+                                f"模型 {_nraw:,} 面原生直读估算需 {_need_gb:.2f}GB，"
+                                f"当前容器可安全使用 {_usable_gb:.2f}GB（上限 {_limit_gb:.1f}GB）；"
+                                "请先安全减面到约500万面以内，或提高容器内存/配置 STLREPAIR_NATIVE_PRELOAD")
                         log(f"检测到特大 STL：{_nraw:,} 面；采用原生直读避免 Python 全量三角汤")
                         _native = _native_preload_stl(path, _target, log)
                         if _native is not None and len(_native.faces) > 0:
                             mesh, fmt = _native, "STL"
                             _use_native = True
+        except RepairError:
+            raise
         except Exception as _nexc:
             log(f"原生预载检查跳过：{type(_nexc).__name__}: {_nexc}")
     if not _use_native:
