@@ -557,9 +557,13 @@ def repair(job_id: str, options: str = Form("{}")):
             msg = str(exc)
             m = re.search(r"降到\s*([\d,]+)\s*面", msg)
             suggested = int(m.group(1).replace(",", "")) if m else 0
+            # 调度器估算与 app 预算公式的舍入可能差几个面（实测建议值仍
+            # 比实际可用高 0.01GB）；在建议值基础上再留 2% 余量确保重试收敛。
+            old_dec = _dec or faces
+            target_dec = min(suggested, int(old_dec * 0.98)) if _dec > 0 else suggested
             if ("内存不足" in msg and suggested >= 50_000
-                    and suggested < (_dec or faces)):
-                _dec = suggested
+                    and target_dec >= 50_000 and target_dec < old_dec):
+                _dec = target_dec
                 opts["decimate_to"] = _dec
                 _auto_decimated = _dec
                 mem_gb = task_runner.estimate_peak_gb(
