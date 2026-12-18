@@ -47,7 +47,7 @@ DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))
 #   REPAIR_ALGO_VERSION —— 修复算法版本（改补洞/法向/清理逻辑时 +1）
 # 两者任一变，旧缓存自动作废。
 GEO_CACHE_VERSION = "v4"   # v4: 预览面数 200万→32万，旧缓存作废
-REPAIR_ALGO_VERSION = "r5"   # r5: 保形修复 + 补洞安全阀 + 结果下载不再二次粗焊，旧结果全部作废
+REPAIR_ALGO_VERSION = "r6"   # r6: 候选仲裁/快速通道/近流形杯子/两阶段MeshFix；旧任务缓存不得复用
 # 子进程（spawn）需要同样的版本号来命名 geometry_after 缓存
 os.environ.setdefault("STLREPAIR_CACHE_VERSION", GEO_CACHE_VERSION)
 os.environ.setdefault("STLREPAIR_ALGO_VERSION", REPAIR_ALGO_VERSION)
