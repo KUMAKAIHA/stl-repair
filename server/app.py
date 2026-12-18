@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -537,16 +538,38 @@ def repair(job_id: str, options: str = Form("{}")):
 
     mem_gb = task_runner.estimate_peak_gb(int(meta.get("size") or 0), faces, _dec)
     outdir = str(job_dir(job_id))
-    try:
-        queued = _runner.submit(
-            job_id,
-            (str(raw), meta["filename"], opts, outdir),
-            input_bytes=int(meta.get("size") or 0),
-            faces=faces,
-            target_faces=_dec,
-        )
-    except RuntimeError as exc:
-        raise HTTPException(429, str(exc))
+    queued = None
+    # 预算公式是估算值；主进程 RSS、容器可用内存和调度器二次 0.92 安全系数
+    # 可能让第一次 submit 仍被拒绝。调度器错误里会给出精确可处理面数，
+    # 此时自动按该值再减面并重试（最多 3 次），而不是让 500 万面模型只能
+    # 手动填「减面到」才能修。用户显式指定减面时同样只会减到更小值。
+    for _attempt in range(4):
+        try:
+            queued = _runner.submit(
+                job_id,
+                (str(raw), meta["filename"], opts, outdir),
+                input_bytes=int(meta.get("size") or 0),
+                faces=faces,
+                target_faces=_dec,
+            )
+            break
+        except RuntimeError as exc:
+            msg = str(exc)
+            m = re.search(r"降到\s*([\d,]+)\s*面", msg)
+            suggested = int(m.group(1).replace(",", "")) if m else 0
+            if ("内存不足" in msg and suggested >= 50_000
+                    and suggested < (_dec or faces)):
+                _dec = suggested
+                opts["decimate_to"] = _dec
+                _auto_decimated = _dec
+                mem_gb = task_runner.estimate_peak_gb(
+                    int(meta.get("size") or 0), faces, _dec)
+                meta.setdefault("logs", []).append(
+                    f"调度器内存校验后自动减面到 {_dec:,} 面并重试")
+                continue
+            raise HTTPException(429, msg)
+    if queued is None:
+        raise HTTPException(429, "服务器内存不足，自动减面重试仍失败")
 
     # 记录算法版本：复用时据此判断旧结果是否还能用
     meta["algo_version"] = REPAIR_ALGO_VERSION
