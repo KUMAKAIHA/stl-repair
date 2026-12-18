@@ -71,8 +71,12 @@ self.onmessage = async (e) => {
       let nearRepaired = false;
       if (opt.fill) {
         const esNear = core.edgeStats(mesh);
+        // 只按「是否有缺陷 + 本地算力规模」决定是否尝试候选；
+        // 不按边界/非流形数量设 128/256 之类的路线阈值。能否采用由
+        // repairNearManifoldSheets 内部的几何验收（水密/流形/面积/最大面）决定。
+        const nfNear = mesh.faces.length / 3 | 0;
         const fewDefects = (esNear.boundaryCount > 0 || esNear.nonmanifoldCount > 0)
-          && esNear.boundaryCount <= 128 && esNear.nonmanifoldCount <= 256;
+          && nfNear <= 1_500_000;
         if (fewDefects) {
           progress('repair', 24, '拆分贴合薄片（近流形修复）');
           const nr = core.repairNearManifoldSheets(mesh, { rounds: 4 });

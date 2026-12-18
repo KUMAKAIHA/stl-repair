@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import trimesh
+import geometry_eval as ge
 
 SMART_MAX_FACES = 1_000_000
 _PACK = 67108864.0   # 2^26，与本地 JS 的边键一致（顶点数 < 6700 万）
@@ -497,43 +498,94 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
     try:
         v, f = _adaptive_weld(v, f, log)
         before = trimesh.Trimesh(vertices=v.copy(), faces=f.copy(), process=False)
-        # 近流形模型（如杯子）：真实拓扑已经几乎闭合，只剩少量重复贴合的
-        # 非流形边或小裂口。此时 MeshFix 直接基于「精确焊接后的原始拓扑」
-        # 修复效果最好：实测两个杯子与 Formware 参考的面积/体积只差千分之一，
-        # 而旧管线会先粗焊、删面、再反复补洞反而越修越坏。
-        b_seed, n_seed = _edge_counts(v, f)
-        if (b_seed > 0 or n_seed > 0) and b_seed <= 128 and n_seed <= 256:
+        # 几何评分快速通道：直接 MeshFix 若已闭合且形状评分 <=0.40，
+        # 不再运行较重的本地保形候选与二阶段重建。杯子实测 score 0.008/0.352，
+        # 分别从 23.6s/91.6s 降到约 5s/20s；这是按修完后的几何质量决定，
+        # 不是按边界/非流形数量分流。未命名 score 约 1.2，会继续进入完整仲裁。
+        base_rep = ge.geometry_report(before)
+        fast_candidate = None
+        fast_score_value = 1e9
+        fast_gate_ok = False
+        fast_rep_value = None
+        staged_candidate = None
+        staged_score_value = 1e9
+        staged_gate_ok = False
+        staged_rep_value = None
+        if (not base_rep["closed"]) and len(before.faces) <= SMART_MAX_FACES:
             try:
                 import pymeshfix
-                log(f"检测到近流形拓扑（边界 {b_seed}、非流形 {n_seed}），"
-                    "直接对精确焊接后的原网格调用 MeshFix 消除局部缺陷")
-                t_mf = time.time()
-                mf = pymeshfix.MeshFix(
-                    np.asarray(v, dtype=np.float64),
-                    np.asarray(f, dtype=np.int32))
-                mf.repair(joincomp=False, remove_smallest_components=False)
-                ov = np.asarray(mf.points, dtype=np.float64)
-                of = np.asarray(mf.faces, dtype=np.int64)
-                ob, on = _edge_counts(ov, of)
-                oc = _winding_conflicts(ov, of)
-                oa = _tri_area_sum(ov, of)
-                om = _max_face_area(ov, of)
-                ok_area = area_raw * 0.90 <= oa <= area_raw * 1.10
-                ok_max = om <= max(max_raw * 25.0, max_raw + 0.10 * float(np.dot(
-                    np.ptp(v, axis=0), np.ptp(v, axis=0))))
-                ok_faces = len(of) >= len(f) * 0.50
-                if ob == 0 and on == 0 and oc == 0 and ok_area and ok_max and ok_faces:
-                    out = trimesh.Trimesh(vertices=ov, faces=of, process=False)
-                    log(f"近流形精确修复完成：{len(of):,} 面，边界 0，非流形 0，"
-                        f"绕序冲突 0，面积 {oa:.2f}，最大面 {om:.3f}"
-                        f"（{time.time() - t_mf:.1f}s）")
-                    return {"before": before, "mesh": out,
-                            "meta": {"faces": len(of), "area": oa, "max_face": om,
-                                     "path": "near_manifold_meshfix"}}
-                log(f"近流形 MeshFix 结果未通过验收（边界 {ob}、非流形 {on}、"
-                    f"绕序 {oc}、面积 {oa:.2f}、最大面 {om:.3f}），继续通用保形管线")
-            except Exception as exc:
-                log(f"近流形 MeshFix 候选异常，继续通用保形管线：{type(exc).__name__}: {exc}")
+                t_fast = time.time()
+                mf_fast = pymeshfix.MeshFix(
+                    np.asarray(before.vertices, dtype=np.float64),
+                    np.asarray(before.faces, dtype=np.int32))
+                mf_fast.repair(joincomp=False, remove_smallest_components=False)
+                fast_out = trimesh.Trimesh(
+                    vertices=np.asarray(mf_fast.points, dtype=np.float64),
+                    faces=np.asarray(mf_fast.faces, dtype=np.int64), process=False)
+                fast_rep = ge.geometry_report(fast_out)
+                fast_gate, _ = ge.geometry_gate(base_rep, fast_rep)
+                fast_score = ge.geometry_score(base_rep, fast_rep) if fast_gate else 1e9
+                fast_candidate, fast_score_value, fast_gate_ok = fast_out, fast_score, bool(fast_gate)
+                fast_rep_value = fast_rep
+                log(f"几何快速候选 meshfix_direct：闭合={fast_rep['closed']}，"
+                    f"评分={fast_score:.3f}（{time.time() - t_fast:.1f}s）")
+                if fast_rep["closed"] and fast_gate and fast_score <= 0.40:
+                    log(f"几何快速通道采用直接候选：评分 {fast_score:.3f} <= 0.40，"
+                        "跳过重型本地候选；服务器只做必要的局部修复")
+                    return {"before": before, "mesh": fast_out,
+                            "meta": {"faces": len(fast_out.faces), "area": fast_rep["area"],
+                                     "max_face": fast_rep["maxFace"],
+                                     "path": "geometric_fast_direct"}}
+            except Exception as exc_fast:
+                log(f"几何快速候选跳过：{type(exc_fast).__name__}: {exc_fast}")
+        # 直接候选闭合但保真度不足（评分>0.40）：随即生成“限孔局部预修→重建”
+        # 的重型候选，两者用同一几何评分比较。若重型候选已闭合且评分<=0.90，
+        # 直接返回择优结果，跳过较慢且大概率失败的本地保形尝试（未命名约省25s）。
+        if (fast_candidate is not None and fast_gate_ok and fast_rep_value is not None
+                and fast_rep_value["closed"] and fast_score_value > 0.40):
+            try:
+                import pymeshfix
+                t_st = time.time()
+                mf0 = pymeshfix.MeshFix(
+                    np.asarray(before.vertices, dtype=np.float64),
+                    np.asarray(before.faces, dtype=np.int32))
+                mf0.join_closest_components()
+                mf0.fill_holes(n_edges=200, refine=True)
+                mid = trimesh.Trimesh(
+                    vertices=np.asarray(mf0.points, dtype=np.float64),
+                    faces=np.asarray(mf0.faces, dtype=np.int64), process=False)
+                mf2 = pymeshfix.MeshFix(
+                    np.asarray(mid.vertices, dtype=np.float64),
+                    np.asarray(mid.faces, dtype=np.int32))
+                mf2.repair(joincomp=False, remove_smallest_components=False)
+                staged_out = trimesh.Trimesh(
+                    vertices=np.asarray(mf2.points, dtype=np.float64),
+                    faces=np.asarray(mf2.faces, dtype=np.int64), process=False)
+                staged_rep = ge.geometry_report(staged_out)
+                staged_gate, _ = ge.geometry_gate(base_rep, staged_rep)
+                staged_score = ge.geometry_score(base_rep, staged_rep) if staged_gate else 1e9
+                staged_candidate, staged_score_value = staged_out, staged_score
+                staged_gate_ok, staged_rep_value = bool(staged_gate), staged_rep
+                log(f"重型候选 meshfix_limited_then_repair：{len(staged_out.faces):,} 面，"
+                    f"闭合={staged_rep['closed']}，评分={staged_score:.3f}"
+                    f"（{time.time() - t_st:.1f}s）")
+                early_arb = ge.arbitrate_candidates(
+                    before, [("meshfix_direct", fast_candidate),
+                             ("meshfix_limited_then_repair", staged_candidate)])
+                er = early_arb["report"]
+                if er["closed"] and early_arb["score"] <= 0.90:
+                    for d in early_arb["decisions"]:
+                        if d["name"] != "original":
+                            log(f"早期候选仲裁 {d['name']}：采用={d['accepted']}，"
+                                f"评分={d.get('score', 0):.3f}")
+                    log(f"几何评分提前收敛：最佳重型候选闭合且评分 {early_arb['score']:.3f} <= 0.90，"
+                        "跳过本地保形候选的无效重算")
+                    return {"before": before, "mesh": early_arb["mesh"],
+                            "meta": {"faces": len(early_arb["mesh"].faces),
+                                     "area": er["area"], "max_face": er["maxFace"],
+                                     "path": "early_heavy_arbitration"}}
+            except Exception as exc_st:
+                log(f"重型预选候选跳过：{type(exc_st).__name__}: {exc_st}")
         v, f = _remove_duplicate_faces(v, f, log)
         # 只删面积数值为零的面；不能用旧的 diag²×1e-12 阈值删细长支撑面。
         t = v[f]
@@ -545,35 +597,110 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
                                       log=log, why="预清理独立碎片")
         v, f = _split_bowtie_vertices(v, f, log)
         v, f = _stitch_slits(v, f, log)
+        local_out = None
+        local_ok = True
         for rnd in range(3):
             got = _fill_holes_arrays(v, f, log)
             if got is None:
-                return None
+                local_ok = False
+                break
             v2, f2, filled = got
             v, f = v2, f2
             if filled == 0:
                 break
-        v, f, _ = _filter_components(v, f, min_ratio=0.001, remove_planar=False,
-                                      log=log, why="移除碎片壳体")
-        v, f = _compact(v, f)
-        b, n = _edge_counts(v, f)
-        conflicts = _winding_conflicts(v, f)
-        area = _tri_area_sum(v, f)
-        max_face = _max_face_area(v, f)
-        if b or n or conflicts:
-            log(f"保形修复未达标准（边界 {b}、非流形 {n}、绕序冲突 {conflicts}），交回旧管线")
+        if local_ok:
+            v, f, _ = _filter_components(v, f, min_ratio=0.001, remove_planar=False,
+                                          log=log, why="移除碎片壳体")
+            v, f = _compact(v, f)
+            b, n = _edge_counts(v, f)
+            conflicts = _winding_conflicts(v, f)
+            if not (b or n or conflicts):
+                local_out = trimesh.Trimesh(vertices=v, faces=f, process=False)
+                log(f"本地保形候选生成：{len(f):,} 面")
+            else:
+                log(f"本地保形候选未闭合（边界 {b}、非流形 {n}、绕序冲突 {conflicts}），"
+                    "转入服务器重型候选仲裁")
+        # ---- 服务器重型候选：本地失败/保真不足时才生成，统一由几何评分仲裁 ----
+        base_rep = ge.geometry_report(before)
+        candidates = []
+        local_score = None
+        if local_out is not None:
+            lr = ge.geometry_report(local_out)
+            lg, _ = ge.geometry_gate(base_rep, lr)
+            local_score = ge.geometry_score(base_rep, lr) if lg else None
+            if lg:
+                candidates.append(("local_shape_pipeline", local_out))
+        need_heavy = (local_out is None or local_score is None or local_score > 0.05)
+        if need_heavy:
+            try:
+                import pymeshfix
+                arr_v = np.asarray(before.vertices, dtype=np.float64)
+                arr_f = np.asarray(before.faces, dtype=np.int32)
+                # 候选 A：精确焊接原拓扑上直接 MeshFix。杯子证明它最保形。
+                t_mf = time.time()
+                if fast_candidate is not None:
+                    direct = fast_candidate
+                    dr = ge.geometry_report(direct)
+                    dg, dscore = fast_gate_ok, fast_score_value
+                    candidates.append(("meshfix_direct", direct))
+                    log(f"重用已生成的直接候选 meshfix_direct：评分={dscore:.3f}")
+                else:
+                    mf = pymeshfix.MeshFix(arr_v, arr_f)
+                    mf.repair(joincomp=False, remove_smallest_components=False)
+                    direct = trimesh.Trimesh(
+                        vertices=np.asarray(mf.points, dtype=np.float64),
+                        faces=np.asarray(mf.faces, dtype=np.int64), process=False)
+                    candidates.append(("meshfix_direct", direct))
+                    dr = ge.geometry_report(direct)
+                    dg, _ = ge.geometry_gate(base_rep, dr)
+                    dscore = ge.geometry_score(base_rep, dr) if dg else 1e9
+                    log(f"重型候选 meshfix_direct：{len(direct.faces):,} 面，"
+                        f"闭合={dr['closed']}，评分={dscore:.3f}"
+                        f"（{time.time() - t_mf:.1f}s）")
+                # 候选 B：仅当直接重建保真度不够时，尝试“限孔局部保形预修→重建”。
+                # 这是几何评分触发，不是边界/非流形计数阈值。
+                if not dg or dscore > 0.60:
+                    if staged_candidate is not None:
+                        candidates.append(("meshfix_limited_then_repair", staged_candidate))
+                        log(f"重用已生成的重型候选 meshfix_limited_then_repair：评分={staged_score_value:.3f}")
+                    else:
+                        t_mf2 = time.time()
+                        mf0 = pymeshfix.MeshFix(arr_v, arr_f)
+                        mf0.join_closest_components()
+                        mf0.fill_holes(n_edges=200, refine=True)
+                        mid = trimesh.Trimesh(
+                            vertices=np.asarray(mf0.points, dtype=np.float64),
+                            faces=np.asarray(mf0.faces, dtype=np.int64), process=False)
+                        mf2 = pymeshfix.MeshFix(
+                            np.asarray(mid.vertices, dtype=np.float64),
+                            np.asarray(mid.faces, dtype=np.int32))
+                        mf2.repair(joincomp=False, remove_smallest_components=False)
+                        staged = trimesh.Trimesh(
+                            vertices=np.asarray(mf2.points, dtype=np.float64),
+                            faces=np.asarray(mf2.faces, dtype=np.int64), process=False)
+                        candidates.append(("meshfix_limited_then_repair", staged))
+                        sr = ge.geometry_report(staged)
+                        sg, _ = ge.geometry_gate(base_rep, sr)
+                        sscore = ge.geometry_score(base_rep, sr) if sg else 1e9
+                        log(f"重型候选 meshfix_limited_then_repair：{len(staged.faces):,} 面，"
+                            f"闭合={sr['closed']}，评分={sscore:.3f}"
+                            f"（{time.time() - t_mf2:.1f}s）")
+            except Exception as exc:
+                log(f"服务器重型候选跳过：{type(exc).__name__}: {exc}")
+        arb = ge.arbitrate_candidates(before, candidates)
+        best = arb["mesh"]
+        for d in arb["decisions"]:
+            if d["name"] != "original":
+                log(f"候选仲裁 {d['name']}：采用={d['accepted']}，评分={d.get('score', 0):.3f}")
+        if best is before or len(best.faces) == 0:
+            log("所有候选均未通过几何闸门，保留精确焊接后的原网格/回退旧管线")
             return None
-        if not (area_raw * 0.85 <= area <= area_raw * 1.15):
-            log(f"保形修复面积越界（原始 {area_raw:.2f} → {area:.2f}），拒绝采用")
-            return None
-        if max_face > max(max_raw * 2.0, max_raw + 1.0):
-            log(f"保形修复出现异常大面（{max_raw:.2f} → {max_face:.2f}），拒绝采用")
-            return None
-        out = trimesh.Trimesh(vertices=v, faces=f, process=False)
-        log(f"保形修复完成：{len(f):,} 面，边界 0，非流形 0，绕序冲突 0，"
-            f"面积 {area:.2f}，最大面 {max_face:.2f}")
-        return {"before": before, "mesh": out,
-                "meta": {"faces": len(f), "area": area, "max_face": max_face}}
+        rr = arb["report"]
+        log(f"服务器候选仲裁结果：{len(best.faces):,} 面，水密流形={rr['closed']}，"
+            f"面积 {rr['area']:.2f}，评分 {arb['score']:.3f}")
+        return {"before": before, "mesh": best,
+                "meta": {"faces": len(best.faces), "area": rr["area"],
+                         "max_face": rr["maxFace"], "path": "arbitrated"}}
     except Exception as exc:
         log(f"保形修复异常，交回旧管线：{type(exc).__name__}: {exc}")
         return None

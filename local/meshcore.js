@@ -1386,6 +1386,98 @@ export function diagnose(mesh) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 统一几何验收与候选评分                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 统一几何报告：修复决策不再看边界边/非流形边是否小于某个魔法数字，
+ * 而是比较候选修完后的拓扑与形状指标。
+ */
+export function geometryReport(mesh) {
+  const nf = mesh.faces.length / 3 | 0;
+  const es = edgeStats(mesh);
+  const ext = bbox(mesh);
+  const diag = Math.hypot(ext[0], ext[1], ext[2]);
+  const area0 = area(mesh);
+  const vol = volume(mesh);
+  const maxFace = maxFaceArea(mesh);
+  let degenerate = 0;
+  const V = mesh.verts, F = mesh.faces;
+  const eps = Math.max(diag * diag * 1e-18, 1e-22);
+  for (let f = 0; f < nf; f++) {
+    const a = F[f * 3] * 3, b = F[f * 3 + 1] * 3, c = F[f * 3 + 2] * 3;
+    if (triArea(V[a], V[a + 1], V[a + 2], V[b], V[b + 1], V[b + 2], V[c], V[c + 1], V[c + 2]) <= eps) degenerate++;
+  }
+  const closed = nf > 0 && es.boundaryCount === 0 && es.nonmanifoldCount === 0
+    && degenerate === 0 && area0 > 0 && vol > 0;
+  return {
+    faces: nf, area: area0, volume: vol, maxFace, ext, diagonal: diag, degenerate,
+    boundary: es.boundaryCount, nonmanifold: es.nonmanifoldCount, closed,
+  };
+}
+
+/**
+ * 候选是否安全：只允许保形范围内的修改。面积/最大面/面数/尺寸是连续的几何量，
+ * 不做“边界<=N 才走某算法”的路线判断；这里只负责拒绝毁形候选。
+ */
+export function geometryGate(base, cand) {
+  const reasons = [];
+  if (cand.faces <= 0 || !(cand.area > 0)) reasons.push('empty-or-zero-area');
+  const ar = base.area > 0 ? cand.area / base.area : 1;
+  if (ar < 0.80 || ar > 1.25) reasons.push(`area-ratio:${ar.toFixed(3)}`);
+  const maxAllowed = Math.max(base.maxFace * 25, base.maxFace + 0.10 * base.diagonal * base.diagonal);
+  if (cand.maxFace > maxAllowed) reasons.push(`max-face:${cand.maxFace.toFixed(3)}>${maxAllowed.toFixed(3)}`);
+  if (cand.faces < base.faces * 0.20) reasons.push(`faces:${cand.faces}<0.20*base`);
+  for (let i = 0; i < 3; i++) {
+    if (base.ext[i] > 1e-9) {
+      const r = cand.ext[i] / base.ext[i];
+      if (r > 1.25) { reasons.push(`extent-expand:${r.toFixed(3)}`); break; }
+    }
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+/** 分数越低越好：闭合流形是硬目标，其次才是缺陷密度与形状保真。 */
+export function geometryScore(base, cand) {
+  const eps = 1e-12;
+  const ar = Math.max(cand.area, eps) / Math.max(base.area, eps);
+  let shape = Math.abs(Math.log(ar)) * 3;
+  if (base.maxFace > eps && cand.maxFace > 0) shape += Math.abs(Math.log(cand.maxFace / base.maxFace)) * 0.2;
+  shape += Math.abs(Math.log(Math.max(cand.faces, 1) / Math.max(base.faces, 1))) * 0.15;
+  for (let i = 0; i < 3; i++) {
+    if (base.ext[i] > 1e-9) shape += Math.abs(Math.log(Math.max(cand.ext[i], 1e-12) / base.ext[i])) * 2;
+  }
+  if (cand.closed) return shape;
+  // 未闭合：以相对缺陷密度为主要项，避免大模型被绝对数量误杀/偏袒；
+  // 同时保留负体积惩罚。开放网格仍可因缺陷密度下降而胜出，但永远在闭合候选之后。
+  const den = Math.max(cand.faces, 1);
+  const defectDensity = (cand.boundary + 5 * cand.nonmanifold) / den;
+  let open = 100 + Math.min(10, defectDensity * 50) + shape;
+  if (cand.volume < 0) open += 5;
+  return open;
+}
+
+/** 从原始网格与若干候选中选出通过安全闸门且分数最低的结果。 */
+export function arbitrateCandidates(baseMesh, candidates) {
+  const base = geometryReport(baseMesh);
+  let bestMesh = baseMesh, bestReport = base, bestScore = geometryScore(base, base);
+  const decisions = [{ name: 'original', accepted: true, score: bestScore, report: base }];
+  for (const c of candidates || []) {
+    if (!c || !c.mesh || c.mesh.faces.length === 0) {
+      decisions.push({ name: c?.name || 'invalid', accepted: false, reasons: ['empty'] });
+      continue;
+    }
+    const rep = geometryReport(c.mesh);
+    const gate = geometryGate(base, rep);
+    const sc = geometryScore(base, rep);
+    const better = gate.ok && sc + 1e-9 < bestScore;
+    decisions.push({ name: c.name || 'candidate', accepted: better, score: sc, gate, report: rep });
+    if (better) { bestMesh = c.mesh; bestReport = rep; bestScore = sc; }
+  }
+  return { mesh: bestMesh, report: bestReport, score: bestScore, decisions };
+}
+
+/* ------------------------------------------------------------------ */
 /* 减面（聚类）                                                        */
 /* ------------------------------------------------------------------ */
 
