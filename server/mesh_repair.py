@@ -111,7 +111,10 @@ def _load_binary_stl(data: bytes, max_faces: int = 0) -> Optional[trimesh.Trimes
         #
         # 正确做法：先按位置焊接顶点（此时还是 float32，内存最省），
         # 再按「连通分量」保留最大的那些壳体，最后才作用于面数。
-        if max_faces and n > max_faces:
+        # 2026-12-18 生产 5.24M 面实测：旧预抽稀把球体截成重复面/非流形碎块，
+        # 后续 193 秒修复产出面积膨胀18倍的垃圾仍被标 repaired。在保拓扑的
+        # 分块降采样实现完成前禁用此破坏性捷径；宁可明确内存失败也不交付毁形件。
+        if False and max_faces and n > max_faces:
             step = int(np.ceil(n / max_faces))
             verts = arr["v"].reshape(-1, 3)                 # float32 视图
             faces = np.arange(len(verts), dtype=np.int32).reshape(-1, 3)
@@ -2738,6 +2741,27 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
 
     m.remove_unreferenced_vertices()
     after = stats(m, deep=(len(m.faces) <= 2_000_000))
+    # 最终几何安全验收：任何修复路线都不得把模型改成另一形状。
+    _shape_err = None
+    try:
+        if before.get("area", 0) > 0:
+            _ar = float(after.get("area", 0)) / float(before["area"])
+            if not (0.80 <= _ar <= 1.25):
+                _shape_err = f"面积保留率 {_ar:.3f}（允许0.80–1.25）"
+        if not _shape_err:
+            for _i, _ax in enumerate("xyz"):
+                _b0 = float((before.get("bbox") or [0, 0, 0])[_i])
+                _b1 = float((after.get("bbox") or [0, 0, 0])[_i])
+                if _b0 > 1e-9:
+                    _rr = _b1 / _b0
+                    if _rr < 0.50 or _rr > 1.25:
+                        _shape_err = f"{_ax} 尺寸保留率 {_rr:.3f}（允许0.50–1.25）"
+                        break
+    except Exception as _exc:
+        _shape_err = f"验收异常 {type(_exc).__name__}"
+    if _shape_err:
+        log(f"⚠ 最终几何验收失败：{_shape_err}；拒绝交付毁形结果")
+        raise RepairError(f"几何验收失败：{_shape_err}，结果已拒绝，请保留原模型或使用安全减面后重试")
     step(92, "导出")
 
     # OBJ 导出对大模型很贵（字符串拼接 + 数倍内存），交给下载接口按需生成
