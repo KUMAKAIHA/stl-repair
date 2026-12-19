@@ -33,7 +33,7 @@ try {
   } } });
   const msg = await done;
   fs.writeFileSync(outp, Buffer.from(msg.stl));
-  console.log(JSON.stringify({ ok: true, faces: msg.nFaces, diag: msg.diag, ms: msg.diag ? undefined : 0 }));
+  console.log(JSON.stringify({ ok: true, faces: msg.nFaces, diag: msg.diag, logs: msg.logs || [] }));
 } catch (err) {
   console.error(String(err && err.message || err));
   process.exit(4);

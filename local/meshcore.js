@@ -1104,7 +1104,13 @@ export function fillHoles(mesh, opts = {}) {
     filled++;
   }
 
-  if (newVerts.length === 0) return { mesh, filled: 0, pinholes: 0, skipped };
+  // 关键：耳切补洞只用原边界顶点、不新增孔心，newVerts 可以为空；
+  // 只有「新顶点和新面都没有」才是真的什么都没补。
+  // 之前仅判断 newVerts.length===0，会丢掉耳切成功的 newFaces，
+  // 导致可三角化的孔被误报 filled=0、日志静默“完成”但网格仍开放。
+  if (newVerts.length === 0 && newFaces.length === 0) {
+    return { mesh, filled: 0, pinholes: 0, skipped };
+  }
 
   const outV = new Float32Array(verts.length + newVerts.length);
   outV.set(verts); outV.set(newVerts, verts.length);
