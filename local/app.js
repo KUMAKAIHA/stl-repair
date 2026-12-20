@@ -7,7 +7,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { initViewerExtras } from './viewer-extras.js';
-import { transformMesh } from './meshcore.js';
+import { transformMesh, solveTargetLocalScale, localScaleWorldExtents } from './meshcore.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
@@ -279,7 +279,7 @@ function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = 
     if (!skipCapture && state.origSize && state.origSize.x > 1e-9) {
       // 修复前/后首次切换只重建几何并沿用当前观察方向/距离；
       // 仅初次载入或用户真正改尺寸/重置时重新取景。
-      applyXformToView(!keepCamera);
+      applyXformToView(!keepCamera, { rotateOnly: true });
     }
     /*
      * HUD 放在 applyXformToView 之后刷新。
@@ -287,7 +287,7 @@ function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = 
      * 会在变换应用后把刚算好的目标尺寸覆盖掉，表现就是 HUD 慢一拍。
      * refreshSizeHud 读的是面板目标值，是权威数据。
      */
-    refreshSizeHud();
+    refreshSizeHud(state.lastWorldSize);
     const gb = $('#gizmoBar');
     if (gb) {
       gb.classList.remove('hidden');
@@ -1101,6 +1101,7 @@ function readTransform() {
     translate: [0, 0, 0],
     pivot: $('#pivot')?.value || 'center',
     targetMm: mm,
+    uniform: !!$('#uniformScale')?.checked,
   };
 }
 
@@ -1186,9 +1187,24 @@ function computeRealLowestZ(sc, rot, center) {
   return Number.isFinite(minZ) ? minZ : null;
 }
 
-function applyXformToView(refitCamera = true) {
+function applyXformToView(refitCamera = true, opts = {}) {
   const t = readTransform();
   if (!state.extras || !state.origSize) return;
+  const rotateOnly = !!opts.rotateOnly;
+  let localScale, worldSize;
+  if (rotateOnly) {
+    // 只改旋转：保持模型当前局部轴缩放（物理尺寸不被旋转扭曲）；
+    // 世界包围盒随姿态变化，随后把面板 XYZ 同步为实际新值。
+    const gt = state.extras.readGroupTransform?.();
+    localScale = gt ? [gt.scale.x, gt.scale.y, gt.scale.z] : [1, 1, 1];
+    const ext = localScaleWorldExtents(state.origSize, t.rotate, localScale);
+    worldSize = { x: ext[0], y: ext[1], z: ext[2] };
+  } else {
+    // 改尺寸/重新贴地：面板 XYZ 是目标世界包围盒，预览/导出用同一个求解器。
+    const solved = solveTargetLocalScale(state.origSize, t.rotate, t.targetMm, t.uniform);
+    localScale = solved.scale;
+    worldSize = { x: solved.worldSize[0], y: solved.worldSize[1], z: solved.worldSize[2] };
+  }
 
   /*
    * 预览只改 group 的矩阵 —— GPU 在绘制时应用，顶点数组一个字节都不动。
@@ -1203,25 +1219,33 @@ function applyXformToView(refitCamera = true) {
    * 之前每次 input 都遍历 172 万顶点（50ms），
    * 连续输入时主线程被占满 —— 这就是"输入极其卡顿"的原因。
    */
-  state.extras.setFromParams(t.scale, t.rotate, {
+  state.extras.setFromParams(localScale, t.rotate, {
     baseSize: state.origSize,
     dropToGround: true,
     lowestZ: null,          // null → 内部退回角点法（快）
   });
+
+  // 面板 XYZ 始终显示预览的真实世界包围盒。旋转会改变世界轴向跨度，
+  // 因此旋转后同步更新；独立 XYZ 在奇异姿态不可达时也回写真实达到值。
+  const setPanel = (id, v) => { const el = $('#' + id); if (el) el.value = +Number(v).toFixed(2); };
+  setPanel('mx', worldSize.x); setPanel('my', worldSize.y); setPanel('mz', worldSize.z);
+  state.lastWorldSize = worldSize;
 
   // 停顿后精确校正
   if (state._preciseTimer) clearTimeout(state._preciseTimer);
   state._preciseTimer = setTimeout(() => {
     state._preciseTimer = null;
     const tt = readTransform();
-    const precise = computeRealLowestZ(tt.scale, tt.rotate, state.origCenter);
+    const gtNow = state.extras.readGroupTransform?.();
+    const curScale = gtNow ? [gtNow.scale.x, gtNow.scale.y, gtNow.scale.z] : localScale;
+    const precise = computeRealLowestZ(curScale, tt.rotate, state.origCenter);
     if (Number.isFinite(precise)) {
       state.extras.dropPrecisely?.();
       refreshSizeHud();
     }
   }, 250);
 
-  refreshSizeHud();
+  refreshSizeHud(worldSize);
   updateXformInfo();
   if (refitCamera) fitCameraToModel();
   requestRender();
@@ -1302,8 +1326,15 @@ function fitCameraToModel() {
  *
  * 只有「没有任何目标值」时（首次加载）才用 origSize 兜底。
  */
-function refreshSizeHud() {
+function refreshSizeHud(measured = null) {
   if (!state.extras) return;
+
+  // 优先显示真实预览的世界包围盒（旋转后的轴向跨度/奇异姿态近似值），
+  // 不再把面板里未经验证的目标数字直接当 HUD。
+  if (measured && Number.isFinite(measured.x) && Number.isFinite(measured.y) && Number.isFinite(measured.z)) {
+    state.extras.setModelSize(measured, { rebuildGrid: false });
+    return;
+  }
 
   const el = (id) => $('#' + id);
   const okNum = (v) => Number.isFinite(v) && v > 0;
@@ -1382,6 +1413,8 @@ function exportWithTransform(fmt) {
   const payload = {
     scale: t.scale,
     rotate: t.rotate,
+    targetMm: t.targetMm,
+    uniform: t.uniform,
     drop: true,
     pivot: t.pivot,
   };
@@ -1547,16 +1580,20 @@ state.extras.transformControls.addEventListener('mouseUp', () => {
     set('ry', roundDeg(deg[1], snap));
     set('rz', roundDeg(deg[2], snap));
 
-    /* ---- 尺寸：按 group 的真实 scale × 原始尺寸 ---- */
+    /* ---- 尺寸：同步为预览真实世界包围盒 XYZ（旋转后按新姿态的轴向跨度） ---- */
     if (state.origSize) {
-      set('mx', +(state.origSize.x * gt.scale.x).toFixed(2));
-      set('my', +(state.origSize.y * gt.scale.y).toFixed(2));
-      set('mz', +(state.origSize.z * gt.scale.z).toFixed(2));
+      const measured = state.extras?.measureSize?.();
+      if (measured) {
+        set('mx', +measured.x.toFixed(2));
+        set('my', +measured.y.toFixed(2));
+        set('mz', +measured.z.toFixed(2));
+        state.lastWorldSize = measured;
+      }
     }
 
     // 松手后用真实顶点精确贴地
     state.extras?.dropPrecisely?.();
-    refreshSizeHud();
+    refreshSizeHud(state.lastWorldSize);
     updateXformInfo();
     fitCameraToModel();
   });
@@ -1617,8 +1654,10 @@ XFORM_INPUTS.forEach((id) => {
      */
     if (id === 'mx' || id === 'my' || id === 'mz') {
       syncUniformMm(id);
+      applyXformToView(true, { rotateOnly: false });
+    } else {
+      applyXformToView(true, { rotateOnly: true });
     }
-    applyXformToView();
   });
   if (id.startsWith('r')) {
     el.addEventListener('blur', () => {
@@ -1626,7 +1665,7 @@ XFORM_INPUTS.forEach((id) => {
       const v = Number(el.value);
       if (snap > 0 && Number.isFinite(v)) {
         el.value = Math.round(v / snap) * snap;
-        applyXformToView();
+        applyXformToView(true, { rotateOnly: true });
       }
     });
   }
@@ -1642,7 +1681,7 @@ $('#snapDeg')?.addEventListener('change', () => {
     const v = Number(el.value);
     if (snap > 0 && Number.isFinite(v)) el.value = Math.round(v / snap) * snap;
   });
-  applyXformToView();
+  applyXformToView(true, { rotateOnly: true });
 });
 
 /* 等比缩放：改一个尺寸框，另外两个按相同比例跟随 */
@@ -1677,13 +1716,18 @@ function syncUniformMm(srcId) {
 
   const orig = state.origSize;
   if (!orig) return;
+  // 等比基准必须是“当前旋转姿态下、未缩放时的世界包围盒”，不是模型自身原始XYZ。
+  // 否则旋转90°后再输 X，会把世界X写成世界Z的尺寸，面板与预览错位。
+  const rotNow = ['rx', 'ry', 'rz'].map((id) => Number($('#' + id)?.value) || 0);
+  const baseWorld = solveTargetLocalScale(orig, rotNow, null).rotatedBase;
+  const base = { x: baseWorld[0], y: baseWorld[1], z: baseWorld[2] };
 
   const axisOf = { mx: 'x', my: 'y', mz: 'z' };
   const fieldOf = { x: 'mx', y: 'my', z: 'mz' };
   const srcAxis = axisOf[srcId];
   if (!srcAxis) return;
 
-  const srcOrig = orig[srcAxis];
+  const srcOrig = base[srcAxis];
   const srcVal = Number($('#' + srcId).value);
   if (!(srcOrig > 1e-9) || !(srcVal > 0)) return;
 
@@ -1698,7 +1742,7 @@ function syncUniformMm(srcId) {
     for (const ax of ['x', 'y', 'z']) {
       if (ax === srcAxis) continue;
       const el = $('#' + fieldOf[ax]);
-      if (el) el.value = +(orig[ax] * k).toFixed(2);
+      if (el) el.value = +(base[ax] * k).toFixed(2);
     }
   } finally {
     uniformSilent = false;

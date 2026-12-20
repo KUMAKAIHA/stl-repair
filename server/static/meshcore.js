@@ -1732,6 +1732,97 @@ export function clusterDecimate(mesh, targetFaces) {
  *    translate  平移量，默认 0
  *    pivot      'center'（默认）| 'origin' | 'min'
  */
+/**
+ * 面板“目标世界包围盒尺寸 XYZ” → 局部轴缩放倍率。
+ *
+ * 预览 group 与导出 transformMesh 共用本函数，保证面板 XYZ、HUD、预览、
+ * 烘焙文件使用同一套变换语义。
+ *   world_i = Σ_j |R_ij| · baseExt_j · localScale_j
+ * - 等比模式：若目标与未缩放旋转后包围盒成同一比例，直接用统一倍率 k；
+ * - 独立 XYZ：求解 3×3 线性方程，可精确达到目标世界尺寸；
+ * - 旋转导致矩阵奇异/目标不可达时，退回主导轴近似，并返回真实达到的尺寸。
+ *
+ * @returns {{scale:number[], worldSize:number[], exact:boolean, rotatedBase:number[]}}
+ */
+export function solveTargetLocalScale(baseSize, rotateDeg = [0, 0, 0], targetMm = null, uniform = null) {
+  const h = [Number(baseSize?.x) || 1, Number(baseSize?.y) || 1, Number(baseSize?.z) || 1];
+  const rx = (Number(rotateDeg[0]) || 0) * Math.PI / 180;
+  const ry = (Number(rotateDeg[1]) || 0) * Math.PI / 180;
+  const rz = (Number(rotateDeg[2]) || 0) * Math.PI / 180;
+  const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry), cz = Math.cos(rz), sz = Math.sin(rz);
+  const R = [
+    [cy * cz, -cy * sz, sy],
+    [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy],
+    [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy],
+  ];
+  const A = [0, 1, 2].map((i) => [0, 1, 2].map((j) => Math.abs(R[i][j]) * h[j]));
+  const rotatedBase = [0, 1, 2].map((i) => A[i][0] + A[i][1] + A[i][2]);
+  const clamp = (v) => Math.min(1e4, Math.max(1e-4, Number.isFinite(v) && v > 0 ? v : 1));
+  let s = [1, 1, 1];
+  let exact = false;
+  if (Array.isArray(targetMm) && targetMm.length === 3) {
+    const target = targetMm.map((v) => Math.max(Number(v) || 1, 1e-6));
+    // 目标与“当前朝向的原始包围盒”各轴同倍率 ⇒ 等比缩放，直接取公共 k。
+    const kr = target.map((v, i) => v / Math.max(rotatedBase[i], 1e-9));
+    const kmin = Math.min(...kr), kmax = Math.max(...kr);
+    const proportional = kmin > 0 && (kmax - kmin) <= Math.max(kmax, kmin) * 1e-5;
+    if (uniform === true || (uniform === null && proportional)) {
+      const k = clamp((kr[0] + kr[1] + kr[2]) / 3);
+      s = [k, k, k];
+      exact = true;
+    } else {
+      // Cramer 法则解 A·s = target（仅 3×3，成本 O(1)）。
+      const det3 = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+      const det = det3(A);
+      const norm = Math.max(1e-12, Math.max(...A.map((r) => Math.hypot(...r))) ** 3);
+      let sol = null;
+      if (Number.isFinite(det) && Math.abs(det) > norm * 1e-10) {
+        sol = [0, 1, 2].map((col) => {
+          const M = A.map((row, i) => row.map((v, j) => (j === col ? target[i] : v)));
+          return det3(M) / det;
+        });
+        if (!sol.every((v) => Number.isFinite(v) && v > 0)) sol = null;
+      }
+      if (sol) {
+        s = sol.map(clamp);
+        const ach = [0, 1, 2].map((i) => A[i][0] * s[0] + A[i][1] * s[1] + A[i][2] * s[2]);
+        exact = ach.every((v, i) => Math.abs(v - target[i]) <= Math.max(1e-3, target[i] * 1e-4));
+      }
+      if (!exact) {
+        // 旋转 45° 等对称姿态下，独立世界 XYZ 可能被线性变换约束为相等。
+        // 回退到主导轴映射并诚实返回实际包围盒；UI 会把面板同步为实际值。
+        const worldOfSelf = [0, 1, 2].map((j) => {
+          const col = [0, 1, 2].map((i) => Math.abs(R[i][j]));
+          return col.indexOf(Math.max(...col));
+        });
+        const selfOfWorld = [0, 0, 0];
+        for (let i = 0; i < 3; i++) selfOfWorld[worldOfSelf[i]] = i;
+        s = [0, 1, 2].map((si) => clamp(target[selfOfWorld[si]] / Math.max(h[si], 1e-9)));
+      }
+    }
+  }
+  const worldSize = [0, 1, 2].map((i) => A[i][0] * s[0] + A[i][1] * s[1] + A[i][2] * s[2]);
+  return { scale: s, worldSize, exact, rotatedBase };
+}
+
+/** 已知局部轴倍率时，返回旋转后的世界包围盒尺寸（与 solveTargetLocalScale 同矩阵）。 */
+export function localScaleWorldExtents(baseSize, rotateDeg = [0, 0, 0], localScale = [1, 1, 1]) {
+  const h = [Number(baseSize?.x) || 1, Number(baseSize?.y) || 1, Number(baseSize?.z) || 1];
+  const rx = (Number(rotateDeg[0]) || 0) * Math.PI / 180;
+  const ry = (Number(rotateDeg[1]) || 0) * Math.PI / 180;
+  const rz = (Number(rotateDeg[2]) || 0) * Math.PI / 180;
+  const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry), cz = Math.cos(rz), sz = Math.sin(rz);
+  const R = [
+    [cy * cz, -cy * sz, sy],
+    [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy],
+    [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy],
+  ];
+  const s = [0, 1, 2].map((i) => Number(localScale[i]) || 1);
+  return [0, 1, 2].map((i) => Math.abs(R[i][0]) * h[0] * s[0] + Math.abs(R[i][1]) * h[1] * s[1] + Math.abs(R[i][2]) * h[2] * s[2]);
+}
+
 export function transformMesh(mesh, t = {}) {
   const { verts, faces } = mesh;
   const nv = verts.length / 3 | 0;
@@ -1767,37 +1858,8 @@ export function transformMesh(mesh, t = {}) {
   /* ---- 2) 决定自身轴倍率（O(1)，不遍历顶点） ---- */
   let useScale;
   if (t.targetMm && t.targetMm.length === 3) {
-    /*
-     * 目标世界尺寸 → 自身轴倍率。
-     *
-     * 对 90° 倍数的旋转，世界轴与自身轴只差一个置换，用旋转矩阵
-     * 每列的最大分量判断即可，完全精确。
-     * 非 90° 时用同一公式得到的仍是同一个近似 —— 关键好处是
-     * 「预览」和「导出」调的是这个函数，结果必然一致。
-     */
-    const R = [
-      [cy * cz, -cy * sz, sy],
-      [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy],
-      [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy],
-    ];
-    const worldOfSelf = [0, 1, 2].map((i) => {
-      const col = [Math.abs(R[0][i]), Math.abs(R[1][i]), Math.abs(R[2][i])];
-      return col.indexOf(Math.max(...col));
-    });
-    const selfOfWorld = [0, 0, 0];
-    for (let i = 0; i < 3; i++) selfOfWorld[worldOfSelf[i]] = i;
-
-    // 旋转后的世界包围盒（用原始尺寸按置换重排即可，无需遍历）
-    const baseExt = [x1 - x0, y1 - y0, z1 - z0];
-    const worldExt = [0, 1, 2].map((wi) => Math.max(baseExt[selfOfWorld[wi]], 1e-9));
-
-    const target = t.targetMm.map((v) => Math.max(Number(v) || 1, 1e-6));
-    const worldRatio = [0, 1, 2].map((i) => target[i] / worldExt[i]);
-
-    useScale = [0, 1, 2].map((si) => {
-      const v = worldRatio[selfOfWorld[si]];
-      return Number.isFinite(v) && v > 0 ? Math.min(1e4, Math.max(1e-4, v)) : 1;
-    });
+    // 与预览共用同一个世界尺寸 → 局部轴倍率求解器。
+    useScale = solveTargetLocalScale({ x: x1 - x0, y: y1 - y0, z: z1 - z0 }, ro, t.targetMm, t.uniform ?? null).scale;
   } else {
     useScale = (t.scale || [1, 1, 1]).map((v) => {
       const n = Number(v);

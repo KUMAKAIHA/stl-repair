@@ -35,6 +35,7 @@ self.onmessage = async (e) => {
         progress('parse', 25, `${stage} ${a?.toLocaleString?.() ?? ''} ${b?.toLocaleString?.() ?? ''}`);
       });
       let mesh = parsed.mesh;
+      xformCache = null;
 
       progress('parse', 55, '焊接顶点');
       const w = core.weld(mesh);
@@ -60,6 +61,7 @@ self.onmessage = async (e) => {
       const opt = msg.options || {};
       const logs = [];
       let mesh = current;
+      xformCache = null;
       const t0 = performance.now();
 
       if (opt.weld) {
@@ -218,7 +220,8 @@ self.onmessage = async (e) => {
 
     } else if (msg.type === 'exportObj') {
       if (!current) throw new Error('没有网格');
-      const mesh = xformCache?.mesh
+      const cacheHit = xformCache && JSON.stringify(xformCache.transform) === JSON.stringify(msg.transform || null);
+      const mesh = cacheHit
         ? xformCache.mesh
         : (msg.transform ? core.transformMesh(current, msg.transform) : current);
       const blob = core.exportOBJ(mesh);
@@ -244,7 +247,8 @@ self.onmessage = async (e) => {
       // 按当前 XYZ 变换导出 STL（本地模式不下发几何，全部在 Worker 里算）
       if (!current) throw new Error('没有网格');
       // 优先复用预览烘焙结果（同一份顶点 → 预览与导出必然一致）
-      const mesh = xformCache?.mesh
+      const cacheHit = xformCache && JSON.stringify(xformCache.transform) === JSON.stringify(msg.transform || null);
+      const mesh = cacheHit
         ? xformCache.mesh
         : (msg.transform ? core.transformMesh(current, msg.transform) : current);
       const bytes = exportSTLBytes(mesh);
