@@ -178,9 +178,10 @@ export function boundaryLoops(mesh) {
  * 算法：以「面」为单位做 BFS，通过共享边传播；一个顶点若被多个不连通的面组
  * 共用，就给除第一组外的每组复制一个新顶点。反复执行直到不再有分裂。
  */
-export function splitNonManifoldVertices(mesh, maxRounds = 5) {
+export function splitNonManifoldVertices(mesh, maxRounds = Infinity) {
   let cur = mesh;
   let totalSplit = 0;
+  // split 数严格单调增加且顶点数有限，自然收敛；不再写死最多5轮。
   for (let round = 0; round < maxRounds; round++) {
     const r = splitOnce(cur);
     if (r.split === 0) break;
@@ -316,7 +317,7 @@ export function boundaryDiagnosis(mesh) {
  * 全过程不改变三角形几何，只复制受影响顶点的索引；配不成对的奇数边
  * 会成为真实边界，交给本地补洞。配对/扇面选择越准确，后面的孔越少。
  */
-export function separateNonManifoldSheets(mesh, maxRounds = 4) {
+export function separateNonManifoldSheets(mesh, maxRounds = Infinity) {
   let verts = mesh.verts;
   let faces = mesh.faces;
   let totalNew = 0, totalPaired = 0, totalNmSeen = 0, rounds = 0;
@@ -538,7 +539,7 @@ export function repairNearManifoldSheets(mesh, opts = {}) {
   let cur = { verts, faces };
   let filled = 0, pinholes = 0, rolledBack = false;
   for (let r = 0; r < 3; r++) {
-    const fr = fillHoles(cur, { maxEdges: 100000 });
+    const fr = fillHoles(cur);
     if (fr.rolledBack) { rolledBack = true; break; }
     if (fr.filled === 0 && fr.pinholes === 0) break;
     filled += fr.filled; pinholes += fr.pinholes;
@@ -651,8 +652,7 @@ export function weld(mesh, eps) {
 function chooseWeldEps(mesh) {
   const diag = diagonal(mesh) || 1;
   const def = Math.max(diag * 1.2e-4, 1e-6);
-  const nf0 = mesh.faces.length / 3 | 0;
-  if (nf0 > 800000) return def;       // 超大模型不重复试焊，避免解析变慢
+  // 取消 >80万面直接放弃试焊的硬开关；每个候选都由同一几何评分比较。
   const exact = Math.min(1e-4, def * 0.01);
   const cands = [exact, def * 0.01, def * 0.03, def * 0.1, def * 0.35, def];
   let bestE = def, bestScore = Infinity;
@@ -790,7 +790,7 @@ export function faceComponents(mesh) {
   return { labels, count };
 }
 
-export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio = 0.001, removePlanar = false } = {}) {
+export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio = 0, removePlanar = false, removeNegligible = false } = {}) {
   const { labels, count } = faceComponents(mesh);
   if (count <= 1) return { mesh, removed: 0, kept: count };
   const sizes = new Uint32Array(count);
@@ -806,13 +806,34 @@ export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio =
   } else {
     const thr = Math.max(1, Math.floor(maxSize * minFaceRatio));
     for (let i = 0; i < count; i++) if (sizes[i] >= thr) keepComp[i] = 1;
+    if (removeNegligible) {
+      // 不按“面数小于0.1%”之类主观占比筛碎片，而以 float32 可分辨的物理体积
+      // 为准：体积相对主壳小到 float32 机器精度量级的闭壳只是拓扑残渣。
+      // 这是一个数值显著性判据，不是任意业务阈值；有实际体积的零件会保留。
+      const { verts, faces } = mesh;
+      const vols = new Float64Array(count);
+      for (let f = 0; f < labels.length; f++) {
+        const a = faces[f * 3] * 3, b = faces[f * 3 + 1] * 3, c = faces[f * 3 + 2] * 3;
+        vols[labels[f]] += (verts[a] * (verts[b + 1] * verts[c + 2] - verts[b + 2] * verts[c + 1])
+          - verts[a + 1] * (verts[b] * verts[c + 2] - verts[b + 2] * verts[c])
+          + verts[a + 2] * (verts[b] * verts[c + 1] - verts[b + 1] * verts[c])) / 6;
+      }
+      let maxVol = 0;
+      for (let i = 0; i < count; i++) maxVol = Math.max(maxVol, Math.abs(vols[i]));
+      const float32Eps = 2 ** -23;   // IEEE-754 float32 机器精度（不是可调筛选阈值）
+      const volTol = maxVol * float32Eps;
+      for (let i = 0; i < count; i++) {
+        if (keepComp[i] && Math.abs(vols[i]) <= volTol) keepComp[i] = 0;
+      }
+      // 至少保留体积最大的主体。
+      if (!keepComp.some(Boolean)) keepComp[labels[0]] = 1;
+    }
     if (removePlanar) {
       /*
-       * 零厚度平面残片：Rhino 导出里可能带一块独立、完全压扁的二维草图
-       * （本模型 1466 面 / 2203mm²，y 方向厚度恰好为 0）。它既不是可打印
-       * 实体，也会被补洞逻辑当成一个真实大孔封成双面壳。只删「面数占比
-       * 小于 5% 且最小包围盒方向厚度 ≤ 对角线×1e-5」的独立分量，正常
-       * 薄壁件（有非零厚度）不会命中。
+       * 零厚度独立残片不是可打印实体，也会被补洞误当成真实大孔。
+       * 不再按「面数占比 <5%」等主观比例筛壳：只按 float32 数值精度判断
+       * 包围盒某方向厚度是否为零（相对模型对角线由机器精度导出），
+       * 并始终保留主分量；真正有非零厚度的薄壁件不会被误删。
        */
       const diag = diagonal(mesh);
       const { verts, faces } = mesh;
@@ -829,10 +850,11 @@ export function filterComponents(mesh, { keepLargestOnly = false, minFaceRatio =
           }
         }
       }
+      const zeroTol = diag * Number.EPSILON * 16;
       for (let i = 0; i < count; i++) {
-        if (!keepComp[i] || sizes[i] >= maxSize * 0.05) continue;
+        if (!keepComp[i] || sizes[i] >= maxSize) continue;
         const dx = mx[i * 3] - mn[i * 3], dy = mx[i * 3 + 1] - mn[i * 3 + 1], dz = mx[i * 3 + 2] - mn[i * 3 + 2];
-        if (Math.min(dx, dy, dz) <= diag * 1e-5) keepComp[i] = 0;
+        if (Math.min(dx, dy, dz) <= zeroTol) keepComp[i] = 0;
       }
     }
   }
@@ -1038,7 +1060,8 @@ export function stitchSlitLoops(mesh, opts = {}) {
 }
 
 export function fillHoles(mesh, opts = {}) {
-  const maxEdges = opts.maxEdges || 100000;
+  // 默认不限制孔环边数；调用方若明确给有限预算才启用上限。
+  const maxEdges = Number.isFinite(opts.maxEdges) ? opts.maxEdges : Infinity;
   const before = edgeStats(mesh);
   const loops = boundaryLoops(mesh);
   if (loops.length === 0) return { mesh, filled: 0, pinholes: 0, skipped: 0 };

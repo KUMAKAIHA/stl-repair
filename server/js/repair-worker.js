@@ -82,7 +82,7 @@ self.onmessage = async (e) => {
         const fewDefects = esNear.boundaryCount > 0 || esNear.nonmanifoldCount > 0;
         if (fewDefects) {
           progress('repair', 24, '拆分贴合薄片（近流形修复）');
-          const nr = core.repairNearManifoldSheets(mesh, { rounds: 4 });
+          const nr = core.repairNearManifoldSheets(mesh);
           if (nr.ok) {
             logs.push(`近流形贴合修复：按顶点扇面拆分 ${nr.split.toLocaleString()} 个顶点，`
               + `移除 ${nr.purged} 个多余重叠面，补回 ${nr.filled} 处缺口`
@@ -123,7 +123,7 @@ self.onmessage = async (e) => {
         } else {
           if (opt.bodies) {
             // 先清掉独立的零厚度草图残片/极小碎片，避免补洞把它们也封成壳体。
-            const rd = core.filterComponents(mesh, { minFaceRatio: 0.001, removePlanar: true });
+            const rd = core.filterComponents(mesh, { removePlanar: true });
             if (rd.removed) {
               logs.push(`预清理独立碎片壳体 ${rd.removed} 个（含零厚度残片）`);
               mesh = core.compactVertices(rd.mesh);
@@ -143,7 +143,7 @@ self.onmessage = async (e) => {
 
           progress('repair', 45, '补洞');
           for (let i = 0; i < 3; i++) {
-            const r = core.fillHoles(mesh, { maxEdges: 100000 });
+            const r = core.fillHoles(mesh);
             if (r.rolledBack) { logs.push('补洞结果变差，已回滚'); break; }
             if (r.filled === 0 && r.pinholes === 0) break;
             mesh = r.mesh;
@@ -171,7 +171,7 @@ self.onmessage = async (e) => {
         progress('repair', 78, '清理碎片壳体');
         const r = core.filterComponents(mesh, {
           keepLargestOnly: !!opt.largest,
-          minFaceRatio: 0.001,
+          removeNegligible: true,
         });
         if (r.removed) logs.push(`移除 ${r.removed} 个碎片壳体`);
         mesh = r.mesh;
