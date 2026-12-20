@@ -1093,15 +1093,61 @@ export function fillHoles(mesh, opts = {}) {
       }
     }
 
+    let added = 0;
     for (let i = 0; i < n; i++) {
       const a = loop[i], b = loop[(i + 1) % n];
       const pa = a * 3, pb = b * 3;
       if (triArea(verts[pa], verts[pa + 1], verts[pa + 2],
         verts[pb], verts[pb + 1], verts[pb + 2], cx, cy, cz) > areaEps) {
         newFaces.push(b, a, ci);
+        added++;
       }
     }
-    filled++;
+    if (added === 0) {
+      // 退化“狭缝孔”：边界点几乎共线，孔心仍在直线上，扇形三角形全是零面积。
+      // 不能静默计为 filled=1（旧实现会只加孤儿顶点，边界数完全不变）。
+      // 沿最长边的一个确定性垂直方向把孔心抬离直线极小距离，封闭狭缝；
+      // 位移取孔自身跨度的相对比例，不依赖模型绝对尺寸/单位。
+      let ex = 0, ey = 0, ez = 0;
+      for (let i = 1; i < n; i++) {
+        const d = Math.hypot(verts[loop[i] * 3] - verts[loop[0] * 3],
+          verts[loop[i] * 3 + 1] - verts[loop[0] * 3 + 1],
+          verts[loop[i] * 3 + 2] - verts[loop[0] * 3 + 2]);
+        if (d > ex) ex = d;
+      }
+      // 用首尾距离作为近似方向（取跨度最大处附近，容错足够）
+      let j = 1;
+      for (; j < n - 1; j++) {
+        const d = Math.hypot(verts[loop[j] * 3] - verts[loop[0] * 3],
+          verts[loop[j] * 3 + 1] - verts[loop[0] * 3 + 1],
+          verts[loop[j] * 3 + 2] - verts[loop[0] * 3 + 2]);
+        if (d >= ex * 0.99) break;
+      }
+      const ib = loop[Math.min(j, n - 1)] * 3, ia = loop[0] * 3;
+      const dx = verts[ib] - verts[ia], dy = verts[ib + 1] - verts[ia + 1], dz = verts[ib + 2] - verts[ia + 2];
+      const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+      // 叉乘取垂直于直线与最小轴方向，保证方向对任何直线都非零。
+      let px, py, pz;
+      if (ax <= ay && ax <= az) { px = 0; py = dz; pz = -dy; }
+      else if (ay <= az) { px = -dz; py = 0; pz = dx; }
+      else { px = dy; py = -dx; pz = 0; }
+      const pl = Math.hypot(px, py, pz) || 1;
+      const lift = Math.max(ext * 1e-4, Math.hypot(dx, dy, dz) * Number.EPSILON * 64);
+      const ix = newVerts.length - 3;
+      cx += px / pl * lift; cy += py / pl * lift; cz += pz / pl * lift;
+      newVerts[ix] = cx; newVerts[ix + 1] = cy; newVerts[ix + 2] = cz;
+      for (let i = 0; i < n; i++) {
+        const a = loop[i], b = loop[(i + 1) % n];
+        const pa = a * 3, pb = b * 3;
+        if (triArea(verts[pa], verts[pa + 1], verts[pa + 2],
+          verts[pb], verts[pb + 1], verts[pb + 2], cx, cy, cz) > areaEps) {
+          newFaces.push(b, a, ci);
+          added++;
+        }
+      }
+    }
+    if (added > 0) filled++;
+    else { newVerts.length -= 3; skipped++; }
   }
 
   // 关键：耳切补洞只用原边界顶点、不新增孔心，newVerts 可以为空；
@@ -1394,6 +1440,47 @@ export function diagnose(mesh) {
 /* ------------------------------------------------------------------ */
 /* 统一几何验收与候选评分                                              */
 /* ------------------------------------------------------------------ */
+
+/**
+ * STL 不保存顶点索引，只保存 float32 坐标。内部拓扑里由补洞/拆分新增的
+ * 不同顶点若恰好落到同一 float32 坐标，导出重载会被读入器合并成非流形边
+ * （茶壶实测内部 nm0，但重载后一条边被4面共享）。这里在最终导出前，
+ * 对坐标完全相同的后续顶点做相对模型对角线的极小分离，保持内部流形拓扑
+ * 在 STL 重载后仍成立。分离尺度由模型尺寸决定，不用固定绝对阈值。
+ */
+export function ensureUniqueVertexCoordinates(mesh) {
+  const { verts, faces } = mesh;
+  const nv = verts.length / 3 | 0;
+  const diag = diagonal(mesh) || 1;
+  // 相对模型尺寸的微分离（约百万分之五对角线）；对约1.3单位茶壶≈6.5e-6。
+  // 大于 float32 在该量级坐标的 ULP，又远小于打印/几何公差。
+  const base = diag * 5e-6;
+  const seen = new Set();
+  const dirs = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1],
+                [1,1,0],[-1,1,0],[1,-1,0],[-1,-1,0],[1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1]];
+  let moved = 0, ordinal = 0;
+  const key = (x, y, z) => `${Math.fround(x)},${Math.fround(y)},${Math.fround(z)}`;
+  for (let i = 0; i < nv; i++) {
+    const k3 = i * 3;
+    const x = verts[k3], y = verts[k3 + 1], z = verts[k3 + 2];
+    let kk = key(x, y, z);
+    if (!seen.has(kk)) { seen.add(kk); continue; }
+    // 只移动这一份副本；尝试不同方向/步长直到与已有坐标全不冲突。
+    let placed = false;
+    for (let step = 1; step <= 256 && !placed; step++) {
+      const dir = dirs[(ordinal + step) % dirs.length];
+      const mag = base * Math.ceil(step / dirs.length);
+      const nx = Math.fround(x + dir[0] * mag), ny = Math.fround(y + dir[1] * mag), nz = Math.fround(z + dir[2] * mag);
+      const nk = `${nx},${ny},${nz}`;
+      if (!seen.has(nk)) {
+        verts[k3] = nx; verts[k3 + 1] = ny; verts[k3 + 2] = nz;
+        seen.add(nk); moved++; placed = true;
+      }
+    }
+    ordinal++;
+  }
+  return { mesh: { verts, faces }, moved };
+}
 
 /**
  * 统一几何报告：修复决策不再看边界边/非流形边是否小于某个魔法数字，

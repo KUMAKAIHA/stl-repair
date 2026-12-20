@@ -2597,8 +2597,8 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     _smart_mesh = None
     _smart_input_faces = -1
     _can_smart = (
-        len(mesh.faces) <= 1_000_000
-        and not mesh.metadata.get("pre_decimated_from")
+        # 不按绝对面数设上限：是否可运行由资源预算/选项决定，保形候选失败会自然回退。
+        not mesh.metadata.get("pre_decimated_from")
         and not opts.get("voxel_remesh")
         and not int(opts.get("smooth_iters") or 0)
         and not int(opts.get("decimate_to") or 0)

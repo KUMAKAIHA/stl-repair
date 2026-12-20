@@ -19,7 +19,8 @@ import numpy as np
 import trimesh
 import geometry_eval as ge
 
-SMART_MAX_FACES = 1_000_000
+# 不设硬编码面数上限；旧值曾把 199 万面茶壶挡在同源本地候选与保形流程之外。
+SMART_MAX_FACES = float("inf")
 _PACK = 67108864.0   # 2^26，与本地 JS 的边键一致（顶点数 < 6700 万）
 
 
@@ -515,8 +516,8 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
             cli = "/app/js/repair_cli.mjs"
             if not (_os.path.exists(node) and _os.path.exists(cli)):
                 return None
-            if len(src.faces) > 1_500_000:
-                return None
+            # 不设面数硬上限：与浏览器本地 worker 一致，候选是否采用交给几何评分；
+            # 子进程异常/超时仅使该候选不可用，由服务器其他候选继续。
             ip = op = None
             try:
                 fd, ip = tempfile.mkstemp(suffix=".stl", prefix="jslocal_in_"); _os.close(fd)
@@ -562,7 +563,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
                 return {"before": before, "mesh": js_candidate,
                         "meta": {"faces": len(js_candidate.faces), "area": js_rep_value["area"],
                                  "max_face": js_rep_value["maxFace"], "path": "local_shared_worker"}}
-        if (not base_rep["closed"]) and len(before.faces) <= SMART_MAX_FACES:
+        if not base_rep["closed"]:
             try:
                 import pymeshfix
                 t_fast = time.time()

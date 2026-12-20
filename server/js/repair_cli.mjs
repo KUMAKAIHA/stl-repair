@@ -12,12 +12,14 @@ const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
 let resolveDone, rejectDone;
 const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
 const logs = [];
+let parsedInfo = null;
 globalThis.self = {
   postMessage(msg) {
     if (!msg) return;
     if (msg.type === 'error') rejectDone(new Error(msg.message || 'local worker error'));
     else if (msg.type === 'repaired') resolveDone(msg);
     else if (msg.type === 'progress') logs.push(msg.detail || msg.stage || '');
+    else if (msg.type === 'parsed') parsedInfo = msg;
   }
 };
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -33,7 +35,8 @@ try {
   } } });
   const msg = await done;
   fs.writeFileSync(outp, Buffer.from(msg.stl));
-  console.log(JSON.stringify({ ok: true, faces: msg.nFaces, diag: msg.diag, logs: msg.logs || [] }));
+  console.log(JSON.stringify({ ok: true, faces: msg.nFaces, diag: msg.diag, logs: msg.logs || [],
+    parsed: parsedInfo ? { diag: parsedInfo.diag, boundary: parsedInfo.boundary, stats: parsedInfo.stats } : null }));
 } catch (err) {
   console.error(String(err && err.message || err));
   process.exit(4);

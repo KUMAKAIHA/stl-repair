@@ -77,9 +77,9 @@ self.onmessage = async (e) => {
         // 只按「是否有缺陷 + 本地算力规模」决定是否尝试候选；
         // 不按边界/非流形数量设 128/256 之类的路线阈值。能否采用由
         // repairNearManifoldSheets 内部的几何验收（水密/流形/面积/最大面）决定。
-        const nfNear = mesh.faces.length / 3 | 0;
-        const fewDefects = (esNear.boundaryCount > 0 || esNear.nonmanifoldCount > 0)
-          && nfNear <= 1_500_000;
+        // 不设面数硬上限：该候选为 O(n)，是否采用始终由几何验收决定。
+        // 曾因 150 万/210 万魔法上限把 199.5 万面茶壶挡在最强候选之外。
+        const fewDefects = esNear.boundaryCount > 0 || esNear.nonmanifoldCount > 0;
         if (fewDefects) {
           progress('repair', 24, '拆分贴合薄片（近流形修复）');
           const nr = core.repairNearManifoldSheets(mesh, { rounds: 4 });
@@ -90,7 +90,13 @@ self.onmessage = async (e) => {
             mesh = nr.mesh;
             nearRepaired = true;
           } else {
-            logs.push(`近流形拆分未达标（边界 ${nr.boundary}、非流形 ${nr.nonmanifold}），回退常规清理`);
+            const improved = nr.boundary < esNear.boundaryCount || nr.nonmanifold < esNear.nonmanifoldCount;
+            if (improved) {
+              logs.push(`近流形拆分未完全达标（边界 ${esNear.boundaryCount}→${nr.boundary}、非流形 ${esNear.nonmanifoldCount}→${nr.nonmanifold}），保留改进后的中间网格继续常规清理`);
+              mesh = nr.mesh;
+            } else {
+              logs.push(`近流形拆分未达标（边界 ${nr.boundary}、非流形 ${nr.nonmanifold}），回退常规清理`);
+            }
           }
         }
       }
@@ -171,6 +177,11 @@ self.onmessage = async (e) => {
         mesh = r.mesh;
         mesh = core.compactVertices(mesh);
       }
+
+      // STL 重载后仍保持内部拓扑：拆开的同坐标副本必须带 float32 可区分的微偏移。
+      const uniq = core.ensureUniqueVertexCoordinates(mesh);
+      if (uniq.moved) logs.push(`坐标去重：分离 ${uniq.moved} 个重合顶点副本（微偏移，保持流形）`);
+      mesh = uniq.mesh;
 
       progress('repair', 88, '最终诊断');
       const diag = core.diagnose(mesh);
