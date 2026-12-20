@@ -493,6 +493,90 @@ export function separateNonManifoldSheets(mesh, maxRounds = Infinity) {
 }
 
 /**
+ * 去除“寄生式内部薄片”：仅沿普通二面边连通时，某些面片只通过非流形边
+ * 挂在正常闭合壳体上，自身开放且 signed volume < 0。燕子的 343 面内翼膜
+ * 就是这种情况；强行拆分后补面会把内部膜封成额外壳体，造成内部异常。
+ * 判据纯几何：开放边界全部来自非流形边、带负体积、不是闭合主壳；
+ * 不使用面数/面积占比等任意阈值。普通开放壳（如另一片待补洞表面）保留。
+ */
+export function removeParasiticFinSheets(mesh) {
+  const { verts, faces } = mesh;
+  const nf = faces.length / 3 | 0;
+  if (nf === 0) return { mesh, removedFaces: 0 };
+  // 第一遍：普通二面边做面并查集；边值编码避免给每条普通边建数组。
+  const em = new Map();
+  const parent = new Int32Array(nf);
+  for (let i = 0; i < nf; i++) parent[i] = i;
+  const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+  const unite = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[a] = b; };
+  for (let f = 0; f < nf; f++) {
+    for (let s = 0; s < 3; s++) {
+      const u = faces[f * 3 + s], w = faces[f * 3 + (s + 1) % 3];
+      const lo = u < w ? u : w, hi = u < w ? w : u;
+      const key = lo * P26 + hi;
+      const val = em.get(key);
+      if (val === undefined) em.set(key, f + 1);                  // 第一面：正数
+      else if (typeof val === 'number' && val >= 0) {             // 第二面：负编码，暂不联合
+        const a = val - 1;
+        em.set(key, -(a * P26 + f + 1));
+      } else if (typeof val === 'number') {                       // 第三面：升级为数组（非流形）
+        const packed = -val - 1;
+        const a = Math.floor(packed / P26), b = packed - a * P26;
+        em.set(key, [a, b, f]);
+      } else {
+        val.push(f);
+      }
+    }
+  }
+  // 只有最终仍为普通二面边（负编码）才联合；若后来升级为三面共边，
+  // 两张片不能通过该非流形边连通，否则寄生薄片会被误并入主壳。
+  for (const val of em.values()) {
+    if (typeof val === 'number' && val < 0) {
+      const packed = -val - 1;
+      const a = Math.floor(packed / P26), b = packed - a * P26;
+      unite(a, b);
+    }
+  }
+  const rootBit = new Uint8Array(nf);
+  const roots = [];
+  for (let f = 0; f < nf; f++) { const r = find(f); if (!rootBit[r]) { rootBit[r] = 1; roots.push(r); } }
+  const boundaryByNm = new Int32Array(nf);   // 来自非流形边的入射次数
+  const pureBoundary = new Int32Array(nf);  // 真正的开放边界（原图 only1 face）
+  for (const val of em.values()) {
+    if (Array.isArray(val)) {
+      for (const f of val) boundaryByNm[find(f)]++;
+    } else if (typeof val === 'number' && val >= 0) {
+      pureBoundary[find(val - 1)]++;
+    }
+  }
+  const vol = new Float64Array(nf);
+  for (let f = 0; f < nf; f++) {
+    const a = faces[f * 3] * 3, b = faces[f * 3 + 1] * 3, c = faces[f * 3 + 2] * 3;
+    vol[find(f)] += (verts[a] * (verts[b + 1] * verts[c + 2] - verts[b + 2] * verts[c + 1])
+      - verts[a + 1] * (verts[b] * verts[c + 2] - verts[b + 2] * verts[c])
+      + verts[a + 2] * (verts[b] * verts[c + 1] - verts[b + 1] * verts[c])) / 6;
+  }
+  const dropRoot = new Uint8Array(nf);
+  let removedFaces = 0;
+  for (const r of roots) {
+    if (pureBoundary[r] === 0 && boundaryByNm[r] > 0 && vol[r] < 0) {
+      dropRoot[r] = 1;
+    }
+  }
+  if (!roots.some(r => dropRoot[r])) return { mesh, removedFaces: 0 };
+  const keep = new Uint32Array(nf);
+  let kept = 0;
+  const outF = new Uint32Array(nf * 3);
+  for (let f = 0; f < nf; f++) {
+    if (dropRoot[find(f)]) { removedFaces++; continue; }
+    outF[kept * 3] = faces[f * 3]; outF[kept * 3 + 1] = faces[f * 3 + 1]; outF[kept * 3 + 2] = faces[f * 3 + 2];
+    kept++;
+  }
+  const out = compactVertices({ verts, faces: outF.slice(0, kept * 3) });
+  return { mesh: out, removedFaces };
+}
+
+/**
  * 浏览器端近流形杯子等模型的完整修复：
  *   1) 按法向连续性配对非流形边并拆开顶点扇面（不移动任何顶点）；
  *   2) 只删除拆分后仍多余的面（每条边保留一对正/反面），打开极小缺口；
@@ -502,7 +586,8 @@ export function separateNonManifoldSheets(mesh, maxRounds = Infinity) {
 export function repairNearManifoldSheets(mesh, opts = {}) {
   const area0 = area(mesh);
   const maxA0 = Math.max(...Array.from({ length: 1 }, () => maxFaceArea(mesh)), 1e-30);
-  const sep = separateNonManifoldSheets(mesh, opts.rounds || 4);
+  const fin = removeParasiticFinSheets(mesh);
+  const sep = separateNonManifoldSheets(fin.mesh, opts.rounds || Infinity);
   let { verts, faces } = sep.mesh;
   const nf = faces.length / 3 | 0;
   // 第二遍：找残留 >2 面共边，正反绕向各保留一个面，其余删除。
@@ -552,7 +637,7 @@ export function repairNearManifoldSheets(mesh, opts = {}) {
     && maxFaceArea(cur) <= Math.max(maxA0 * 25, maxA0 + 1e-9);
   return {
     mesh: cur, ok,
-    split: sep.split, paired: sep.paired, rounds: sep.rounds,
+    split: sep.split, paired: sep.paired, rounds: sep.rounds, removedFinFaces: fin.removedFaces,
     purged: drop.size, filled, pinholes, rolledBack,
     boundary: es.boundaryCount, nonmanifold: es.nonmanifoldCount, area: area1,
   };

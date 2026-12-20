@@ -84,6 +84,7 @@ self.onmessage = async (e) => {
           progress('repair', 24, '拆分贴合薄片（近流形修复）');
           const nr = core.repairNearManifoldSheets(mesh);
           if (nr.ok) {
+            if (nr.removedFinFaces) logs.push(`剔除非流形内部寄生薄片 ${nr.removedFinFaces.toLocaleString()} 个面（边界全部由非流形边构成且 signed volume<0）`);
             logs.push(`近流形贴合修复：按顶点扇面拆分 ${nr.split.toLocaleString()} 个顶点，`
               + `移除 ${nr.purged} 个多余重叠面，补回 ${nr.filled} 处缺口`
               + (nr.pinholes ? ` + ${nr.pinholes} 个针孔` : '') + '（未移动顶点、未重铺表面）');
