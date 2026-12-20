@@ -188,25 +188,20 @@ self.onmessage = async (e) => {
       const diag = core.diagnose(mesh);
       current = mesh;
 
-      /*
-       * 碎裂几何诊断：本地模式没有体素重建能力，只给出建议让用户
-       * 切到服务器模式处理（体素重建会磨平细节，不该自动做）。
-       */
+      // 本地模式已尽力仍不水密/流形：无条件建议到服务器继续尝试更强候选，
+      // 不再按碎片数/非流形数阈值决定是否给建议（避免筛选遗漏与小模型误报）。
       let advice = null;
-      // diagnose() 返回的字段是下划线命名
       const bnd = diag.boundary_edges || 0;
       const nm = diag.nonmanifold_edges || 0;
-      const parts = diag.bodies || 1;
-      if ((bnd > 0 || nm > 0) && (parts > 8 || nm > Math.max(200, diag.faces / 2000))) {
+      if (bnd > 0 || nm > 0) {
         advice = {
-          kind: 'voxel_suggest',
-          parts, nonmanifold: nm, boundary: bnd,
-          message:
-            `该模型碎裂严重（${parts} 个碎片、${nm} 条非流形边），` +
-            `浏览器端补洞无法封闭。可切到「服务器模式」并勾选「体素重建」再修一次` +
-            ` —— 注意它会磨平曲面细节（锐边、铭文、薄壁会变圆钝）。`,
+          kind: 'server_suggest',
+          parts: diag.bodies || 1, nonmanifold: nm, boundary: bnd,
+          message: `本地模式修复后仍有 ${bnd} 条边界边、${nm} 条非流形边。` +
+            '服务器模式可使用 MeshFix/MeshLab 等额外候选继续修复；' +
+            '点击下方按钮会自动切换到服务器并上传当前原始文件，不会自动做体素重建。',
         };
-        logs.push('已生成体素重建建议（本地模式不支持，需切换到服务器模式）');
+        logs.push('已生成服务器进阶修复建议（将自动上传原始文件继续尝试）');
       }
 
       const prev = buildPreview(mesh);

@@ -33,6 +33,7 @@ const state = {
   basePositions: null,    // 服务端模式的未变换几何（供本地烘焙）
   origSize: null,         // {x,y,z} 未变换时的包围盒尺寸（mm），缩放基准
   origFile: null,         // origSize 属于哪个文件（换文件才重置面板）
+  originalFile: null,     // 当前模型原始 File（本地→服务器自动重试时无需重新选文件）
   epoch: 0,               // 每次换文件/模式递增；异步预览响应必须匹配，防旧任务回写
 };
 
@@ -276,7 +277,9 @@ function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = 
      * 无限循环（每次烘焙又触发新的烘焙），实测把 155 涨到 11200。
      */
     if (!skipCapture && state.origSize && state.origSize.x > 1e-9) {
-      applyXformToView(true);
+      // 修复前/后首次切换只重建几何并沿用当前观察方向/距离；
+      // 仅初次载入或用户真正改尺寸/重置时重新取景。
+      applyXformToView(!keepCamera);
     }
     /*
      * HUD 放在 applyXformToView 之后刷新。
@@ -367,6 +370,9 @@ function resetModelState() {
   $('#workspace')?.classList.add('hidden');
   const meta = $('#fileMeta');
   if (meta) { meta.textContent = ''; delete meta.dataset.baseText; }
+  state.lastAdvice = null;
+  const adv = $('#repairAdvice');
+  if (adv) { adv.innerHTML = ''; adv.classList.add('hidden'); }
 }
 
 /* ================= 工具 ================= */
@@ -493,7 +499,8 @@ function onWorkerMessage(e) {
     state.after = { pos: m.preview.pos, nFaces: m.preview.nFaces };
     state.basePositions = m.preview.pos;
     setActiveView('after');                    // 按钮跟着切，别停在「修复前」
-    showTriangles(m.preview.pos, null, 'after');
+    // 修复完成自动切到修复后时保持同一观察方向/距离，方便和修复前直接对照。
+    showTriangles(m.preview.pos, null, 'after', true);
 
     // 下载按钮统一走 exportWithTransform：带变换参数时按变换导出
     const stl = new Blob([m.stl], { type: 'model/stl' });
@@ -566,24 +573,39 @@ function renderResult(d, logs, advice) {
    */
   const advBox = $('#repairAdvice');
   if (advBox) {
-    if (advice && advice.kind === 'voxel_suggest') {
+    if (advice && (advice.kind === 'voxel_suggest' || advice.kind === 'server_suggest')) {
+      const toServer = advice.kind === 'server_suggest';
       advBox.innerHTML = `
-        <b>建议：可尝试「体素重建」</b>
+        <b>${toServer ? '建议：转到服务器继续修复' : '建议：可尝试「体素重建」'}</b>
         <p>${advice.message}</p>
         <p class="adv-note">
-          体素重建是把模型重新"体素化"再生成曲面，
-          <b>会磨平锐边、铭文和薄壁细节</b>，无法撤销。
-          建议先下载当前结果在切片软件里对比，再决定是否重建。
+          ${toServer
+            ? '将自动切换到服务器模式并上传当前原始文件，使用更强的候选继续尝试，无需重新选择文件。'
+            : '体素重建是把模型重新"体素化"再生成曲面，<b>会磨平锐边、铭文和薄壁细节</b>，无法撤销。建议先下载当前结果在切片软件里对比，再决定是否重建。'}
         </p>
         <button type="button" id="btnApplyVoxel" class="ghost-btn">
-          勾选体素重建并重新修复
+          ${toServer ? '转到服务器并自动上传修复' : '勾选体素重建并重新修复'}
         </button>`;
       advBox.classList.remove('hidden');
       const btn = $('#btnApplyVoxel');
       if (btn) {
-        btn.onclick = () => {
+        btn.onclick = async () => {
+          if (btn.disabled) return;
           const cb = $('#oVoxel');
-          if (cb) cb.checked = true;
+          if (cb && !toServer) cb.checked = true;
+          if (state.mode === 'local') {
+            // 本地模式收到“切到服务器+体素重建”建议：保留同一个 File，
+            // 自动切模式→上传→服务器诊断预览→开始修复；无需用户再次选文件。
+            const file = state.originalFile;
+            if (!file) { alert('原始文件引用已失效，请重新选择文件'); return; }
+            btn.disabled = true;
+            applyMode('server');
+            const uploaded = await handleFile(file);
+            if (uploaded && state.mode === 'server' && state.before) {
+              await runRepair();
+            }
+            return;
+          }
           const rb = $('#btnRepair');
           if (rb) rb.click();
         };
@@ -637,6 +659,7 @@ async function handleFile(file) {
   state.fileSize = fmtBytes(file.size);
   // 换文件：视图按钮、几何缓存、基准尺寸、状态令牌全部复位。
   resetModelState();
+  state.originalFile = file;
   state.busy = true;       // 解析/首屏完成前不允许重复选文件或切模式
   $('#transformCard').classList.add('hidden');
   $('#fileName').textContent = file.name;
@@ -645,9 +668,10 @@ async function handleFile(file) {
 
   try {
     if (state.mode === 'server') {
-      await handleServerUpload(file);
+      return await handleServerUpload(file);
     } else {
       await handleLocalUpload(file);
+      return true;
     }
   } finally {
     resetInput();          // 允许再次选择同一个文件
@@ -1162,7 +1186,7 @@ function computeRealLowestZ(sc, rot, center) {
   return Number.isFinite(minZ) ? minZ : null;
 }
 
-function applyXformToView() {
+function applyXformToView(refitCamera = true) {
   const t = readTransform();
   if (!state.extras || !state.origSize) return;
 
@@ -1199,7 +1223,7 @@ function applyXformToView() {
 
   refreshSizeHud();
   updateXformInfo();
-  fitCameraToModel();
+  if (refitCamera) fitCameraToModel();
   requestRender();
 }
 
@@ -1474,7 +1498,8 @@ $('#btnWire').addEventListener('click', () => {
   requestRender();
 });
 $('#btnReset').addEventListener('click', () => {
-  switchView(state.showAfter && state.after ? 'after' : 'before');
+  // “重置视角”才重新取景；普通修复前/后切换不重置相机。
+  switchView(state.showAfter && state.after ? 'after' : 'before', false);
 });
 /** 同步「修复前/修复后」按钮的激活态（修复完成后要自动切到「修复后」） */
 function setActiveView(v) {
@@ -1482,13 +1507,14 @@ function setActiveView(v) {
   state.showAfter = v === 'after';
 }
 
-/** 切到指定视图。命中缓存时只换 group 子节点，不会重建几何。 */
-function switchView(v) {
+/** 切到指定视图。命中缓存时只换 group 子节点，不会重建几何。
+ * 默认保持相机方向/距离（修复前后对比时不跳视角）；仅“重置视角”传 false。 */
+function switchView(v, keepCamera = true) {
   if (v === 'after' && !state.after) { alert('请先执行修复'); return; }
   const target = v === 'after' ? state.after : state.before;
   if (!target) return;
   setActiveView(v);
-  showTriangles(target.pos, target.boundaryPos, v);
+  showTriangles(target.pos, target.boundaryPos, v, keepCamera);
 }
 
 $$('.seg button').forEach(btn => btn.addEventListener('click', () => switchView(btn.dataset.view)));
@@ -1703,6 +1729,7 @@ $$('#modeSwitch button').forEach(btn => btn.addEventListener('click', async () =
   if (state.fileName) {
     resetModelState();
     $('#transformCard').classList.add('hidden');
+    state.originalFile = null;
     hideProgress();
   }
 }));
