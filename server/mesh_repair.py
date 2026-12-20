@@ -2704,6 +2704,22 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         log("保形修复结果与减面后的网格不一致，回退旧管线")
         _smart_mesh = None
 
+    # 通用短路：自动/手动减面后若拓扑仍是水密流形（边界0、非流形0），
+    # 说明减面本身已保形成功。此时绝不能再进入旧清理链——它会删“退化面/小壳体”
+    # 把一个封闭网格重新开洞。建群.obj 实测：减面后 240 万面边界0非流形0，
+    # 旧链却删退化面再补洞，最终留下12条边界被判失败。
+    # 只当用户没有要求体素/平滑等额外重建操作时直接采用保形结果。
+    if (_smart_mesh is None and HAS_MESHLAB and len(mesh.faces) != original_faces
+            and not opts.get("voxel_remesh") and not int(opts.get("smooth_iters") or 0)):
+        try:
+            _pb, _pn = _count_edges(mesh)
+            if _pb == 0 and _pn == 0:
+                log("减面后拓扑保持水密流形：跳过会删面开洞的破坏性清理，直接交付保形结果")
+                _smart_mesh = mesh
+                _smart_input_faces = len(mesh.faces)
+        except Exception as _pe:
+            log(f"减面后保形短路检查跳过：{type(_pe).__name__}: {_pe}")
+
     # ---- 减面后的拓扑状况（仅记录，不做删面修复）----
     #
     # 实测结论：
