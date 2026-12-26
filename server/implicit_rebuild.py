@@ -65,6 +65,27 @@ def _vertex_normals(mesh: trimesh.Trimesh) -> Tuple[np.ndarray, np.ndarray]:
     return v[ok], vn[ok]
 
 
+def _self_intersection_count(mesh: trimesh.Trimesh):
+    """服务器深检：闭合外观的网格仍可能有自相交（本地无法检出）。"""
+    try:
+        import pymeshlab
+        ms = pymeshlab.MeshSet()
+        try:
+            ms.add_mesh(pymeshlab.Mesh(
+                vertex_matrix=np.asarray(mesh.vertices, dtype=np.float64),
+                face_matrix=np.asarray(mesh.faces, dtype=np.int32)))
+            ms.apply_filter("compute_selection_by_self_intersections_per_face")
+            sel = ms.current_mesh().face_selection_array()
+            return int(np.sum(sel)) if sel is not None else 0
+        finally:
+            try:
+                ms.clear()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
 def _auto_resolution(mesh: trimesh.Trimesh, budget: int, max_nodes: int) -> Tuple[int, float, int]:
     """由面积/目标三角数估 pitch，再由格点预算约束分辨率。"""
     ext = np.asarray(mesh.extents, dtype=np.float64)
@@ -98,6 +119,21 @@ def implicit_rebuild(mesh: trimesh.Trimesh, opts: Dict[str, Any] | None = None, 
     if float(mesh.volume) < 0:
         mesh = mesh.copy()
         mesh.invert()
+    # 已经水密、流形、绕向一致且体积正确的模型没有任何需要“猜”的缺口：
+    # 隐式重采样只会损失高频细节或引入凸点，直接保留原始三角面最优。
+    try:
+        already_closed = bool(mesh.is_watertight and mesh.is_winding_consistent and float(mesh.volume) > 0)
+    except Exception:
+        already_closed = False
+    if already_closed and not n_req:
+        si = _self_intersection_count(mesh)
+        if si == 0:
+            log("输入已是闭合流形且服务器深检无自相交，保细节重建直接保留原始表面，不做格点重采样")
+            return mesh.copy()
+        elif si is not None:
+            log(f"输入水密但服务器深检发现 {si} 个自相交面，进入连续隐式重建消除自相交")
+        else:
+            log("输入水密但服务器自相交深检不可用，保守进入连续隐式重建")
     n_est, pitch_est, nodes_est = _auto_resolution(mesh, budget, max_nodes)
     if n_req > 0:
         ext = np.asarray(mesh.extents, dtype=np.float64)
@@ -201,12 +237,22 @@ def implicit_rebuild(mesh: trimesh.Trimesh, opts: Dict[str, Any] | None = None, 
             num[ok] += ww[ok] * (np.einsum("ij,ij->i", nn, xx) - offsets[safe_near[ok, k]])
             den[ok] += ww[ok]
         nearest = dist[:, 0] if dist.ndim > 1 else dist
-        valid = (den > np.finfo(np.float64).tiny) & np.isfinite(nearest) & (nearest <= trust)
-        vals = field[idx[:, 0], idx[:, 1], idx[:, 2]]
-        vals[valid] = num[valid] / den[valid]
-        # den 太小的节点保持背景内/外符号，不产生伪零面。
+        base = field[idx[:, 0], idx[:, 1], idx[:, 2]]
+        # 连续权重：距采样越远，切平面推断权重平滑衰减到背景闭包场，
+        # 不再硬切换导致一圈凸起/方块接缝。
+        alpha = np.clip((trust - nearest) / max(trust * 0.5, 1e-30), 0.0, 1.0)
+        has = (den > np.finfo(np.float64).tiny) & np.isfinite(nearest) & (nearest < trust)
+        vals = base.copy()
+        if has.any():
+            vals[has] = base[has] * (1.0 - alpha[has]) + (num[has] / den[has]) * alpha[has]
         field[idx[:, 0], idx[:, 1], idx[:, 2]] = vals
         solved += len(x)
+    # 对整个连续场（含背景与切平面推断的过渡）做一次轻度扩散：
+    # 抑制局部切平面权重形成的细小凸包和高频波纹，不改变内/外拓扑。
+    post_sigma = float(opts.get("implicit_post_sigma") if opts.get("implicit_post_sigma") is not None else 0.65)
+    if post_sigma > 0:
+        from scipy.ndimage import gaussian_filter as _gf
+        field = _gf(field, sigma=post_sigma)
     log(f"连续隐式场求解完成：{solved:,} 个近表面节点，耗时 {time.time()-t0:.1f}s")
 
     try:
@@ -232,10 +278,13 @@ def implicit_rebuild(mesh: trimesh.Trimesh, opts: Dict[str, Any] | None = None, 
         if len(parts) > 1:
             vols = [abs(float(p.volume)) if len(p.faces) else 0.0 for p in parts]
             vmax = max(vols) if vols else 0.0
+            # Marching Cubes 一个连通等值面至少要跨越相邻插值单元才能稳定存在；
+            # 小于 4 个格点体积的孤立闭壳是局部场起伏产生的凸包/微泡。
             cell_vol = float(np.prod(pitch))
-            keep = [p for p, vv in zip(parts, vols) if vv > cell_vol]
+            min_component_vol = 4.0 * cell_vol
+            keep = [p for p, vv in zip(parts, vols) if vv > min_component_vol]
             if keep and len(keep) < len(parts):
-                log(f"隐式等值面数值微泡清理：{len(parts)} → {len(keep)} 个有效壳体（小于单格体积 {cell_vol:.3f} mm³ 的插值噪声剔除）")
+                log(f"隐式等值面数值微泡清理：{len(parts)} → {len(keep)} 个有效壳体（小于格点支持体积 {min_component_vol:.3f} mm³ 的孤立凸包/微泡剔除）")
                 out = trimesh.util.concatenate(keep) if len(keep) > 1 else keep[0].copy()
                 out.metadata.clear()
     except Exception as _pe:
