@@ -192,7 +192,7 @@ export function initViewerExtras(ctx) {
   let attached = null;
 
   // 以下是拖拽/缩放状态，必须在使用前声明（let 有暂时性死区）
-  let uniformScale = true;
+  let uniformScale = false;                 // 预览等比缩放默认关闭：各轴独立
   let uniformRatio = 1;                    // 等比模式下的统一倍率
   const lastScale = new THREE.Vector3(1, 1, 1);
 
