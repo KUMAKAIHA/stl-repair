@@ -112,7 +112,7 @@ export function initViewerExtras(ctx) {
   tc.setSize(1.05);              // 稍微放大，圆环好抓
   tc.setSpace('world');
   tc.setMode('rotate');          // 默认就是旋转
-  tc.enabled = true;             // 加载模型后立刻能拖，不用先点按钮
+  tc.enabled = false;            // 手柄默认关闭，用户点旋转/缩放后才启用
   tc.setRotationSnap(Math.PI / 12);   // 默认吸附 15°
 
   /*
@@ -192,7 +192,7 @@ export function initViewerExtras(ctx) {
   let attached = null;
 
   // 以下是拖拽/缩放状态，必须在使用前声明（let 有暂时性死区）
-  let uniformScale = false;                 // 预览等比缩放默认关闭：各轴独立
+  let uniformScale = true;                  // 恢复等比缩放复选框原默认值
   let uniformRatio = 1;                    // 等比模式下的统一倍率
   const lastScale = new THREE.Vector3(1, 1, 1);
 

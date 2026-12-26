@@ -64,9 +64,9 @@
 
           <!-- 拖拽手柄模式切换 -->
           <div id="gizmoBar" class="gizmo-bar hidden">
-            <button data-gizmo="rotate" class="active" title="拖动圆环绕轴旋转（按吸附步长对齐）">旋转</button>
+            <button data-gizmo="rotate" title="拖动圆环绕轴旋转（按吸附步长对齐）">旋转</button>
             <button data-gizmo="scale" title="拖动方块等比/分轴缩放">缩放</button>
-            <button data-gizmo="off" title="隐藏手柄">关闭</button>
+            <button data-gizmo="off" class="active" title="隐藏手柄">关闭</button>
           </div>
 
           <!-- 角落尺寸显示（由 viewer-extras.js 注入，这里只留骨架位置） -->
@@ -160,7 +160,7 @@
           </div>
 
           <label class="chk" style="margin-top:6px">
-            <input type="checkbox" id="uniformScale">
+            <input type="checkbox" id="uniformScale" checked>
             等比缩放（改一个轴，三轴同步）
           </label>
 

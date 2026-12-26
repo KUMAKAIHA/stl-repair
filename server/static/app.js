@@ -21,6 +21,7 @@ const state = {
   before: null,           // { pos, nFaces }
   after: null,
   showAfter: false,
+  gizmoMode: 'off',       // 预览框下方三键默认「关闭」
   wireframe: false,
   worker: null,
   jobId: null,
@@ -131,6 +132,7 @@ state.extras = initViewerExtras({
 /** 手柄模式切换 */
 function setGizmoMode(mode) {
   if (!state.extras) return;
+  state.gizmoMode = mode || 'off';
   const bar = $('#gizmoBar');
   if (bar) bar.classList.remove('hidden');
 
@@ -163,11 +165,21 @@ function clearGroup(dispose = true) {
  * computeVertexNormals + 上传 70MB 缓冲要好几秒，主线程直接卡死。
  * 这里只在首次构建时算一次，之后切换只是换 group 的子节点。
  */
-function buildView(pos, boundaryPos) {
+function buildView(pos, boundaryPos, bounds = null) {
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   // flatShading=true 时由 WebGL 片元导数提供法向，无需 normal attribute。
-  geom.computeBoundingBox();
+  let ctr = new THREE.Vector3();
+  let size = new THREE.Vector3();
+  if (bounds && bounds.centered && bounds.size) {
+    // Worker 已居中并给出包围盒：直接使用元数据，主线程零大型顶点循环。
+    size.set(bounds.size[0], bounds.size[1], bounds.size[2]);
+    geom.boundingBox = new THREE.Box3(
+      new THREE.Vector3(-size.x / 2, -size.y / 2, -size.z / 2),
+      new THREE.Vector3(size.x / 2, size.y / 2, size.z / 2));
+    geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), size.length() / 2);
+  } else {
+    geom.computeBoundingBox();
   /*
    * 把几何居中到「包围盒中心 = 原点」。
    *
@@ -178,9 +190,9 @@ function buildView(pos, boundaryPos) {
    *
    * 几何若保留原始坐标（如 min.y = -3.02），上面三件事全都会偏。
    */
-  const ctr = new THREE.Vector3();
-  geom.boundingBox.getCenter(ctr);
-  geom.translate(-ctr.x, -ctr.y, -ctr.z);
+    geom.boundingBox.getCenter(ctr);
+    geom.translate(-ctr.x, -ctr.y, -ctr.z);
+  }
 
   const mesh = new THREE.Mesh(geom, material.clone());
   mesh.material.wireframe = state.wireframe;
@@ -201,8 +213,7 @@ function buildView(pos, boundaryPos) {
     }));
   }
 
-  const size = new THREE.Vector3();
-  geom.boundingBox.getSize(size);
+  if (!(bounds && bounds.centered)) geom.boundingBox.getSize(size);
   return {
     obj: mesh, lines,
     size: size.clone(),
@@ -215,7 +226,7 @@ function buildView(pos, boundaryPos) {
  * 显示某个视图。view 是 { pos, boundaryPos }，key 用来缓存（'before' / 'after'）。
  * 命中缓存时只做一次 group 换节点，毫秒级。
  */
-function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = false) {
+function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = false, bounds = null) {
   const cacheKey = key || null;
 
   if (cacheKey && state.built[cacheKey] && state.built[cacheKey].posRef === pos) {
@@ -227,7 +238,7 @@ function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = 
     return;
   }
 
-  const view = buildView(pos, boundaryPos);
+  const view = buildView(pos, boundaryPos, bounds);
   if (cacheKey) {
     // 同一个 key 的旧缓存要释放掉，否则内存翻倍
     const oldEntry = state.built[cacheKey];
@@ -266,9 +277,10 @@ function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = 
     // 基准尺寸变了要重算面板值？不需要 —— 同一模型的 base 不变，
     // 面板里用户填的目标 mm 仍然有效。
     state.extras.attach(view.obj);
-    // 手柄默认就开放旋转，不用先点按钮
-    state.extras.setEnabled(true);
-    state.extras.setMode('rotate');
+    // 三个手柄按钮默认处于「关闭」；仅在用户主动选过旋转/缩放时启用。
+    const gm = state.gizmoMode || 'off';
+    state.extras.setEnabled(gm !== 'off');
+    if (gm !== 'off') state.extras.setMode(gm);
     /*
      * 只有「原始几何」上来时才重放变换。
      *
@@ -292,7 +304,7 @@ function showTriangles(pos, boundaryPos, key, keepCamera = false, skipCapture = 
     if (gb) {
       gb.classList.remove('hidden');
       gb.querySelectorAll('button').forEach(
-        (b) => b.classList.toggle('active', b.dataset.gizmo === 'rotate'));
+        (b) => b.classList.toggle('active', b.dataset.gizmo === gm));
     }
   }
   /*
@@ -350,6 +362,8 @@ function resetModelState() {
   state.epoch++;
   state.before = state.after = state.beforeDiag = state.afterDiag = null;
   state.showAfter = false;
+  state.gizmoMode = 'off';
+  state.extras?.setEnabled?.(false);
   state.busy = false;
   state.workerReady = false;
   state.jobId = null;
@@ -473,11 +487,11 @@ function onWorkerMessage(e) {
   } else if (m.type === 'preview') {
     state.workerReady = true;
     if (m.which === 'before') {
-      state.before = { pos: m.pos, nFaces: m.nFaces };
+      state.before = { pos: m.pos, nFaces: m.nFaces, bounds: m.bounds || null };
       $('#workspace').classList.remove('hidden');
       $('#transformCard').classList.remove('hidden');
       setActiveView('before');
-      showTriangles(m.pos, null, 'before');
+      showTriangles(m.pos, null, 'before', false, false, m.bounds || null);
       state.busy = false;
       hideProgress();
       const note = m.simplified
@@ -486,9 +500,9 @@ function onWorkerMessage(e) {
       $('#fileMeta').textContent = `${state.fileSize} · ${state.beforeDiag.faces.toLocaleString()} 面 ${note}`;
       $('#workspace').scrollIntoView({ behavior: 'smooth', block: 'start' });
     } else {
-      state.after = { pos: m.pos, nFaces: m.nFaces };
+      state.after = { pos: m.pos, nFaces: m.nFaces, bounds: m.bounds || null };
       setActiveView('after');
-      showTriangles(m.pos, null, 'after');
+      showTriangles(m.pos, null, 'after', false, false, m.bounds || null);
       state.busy = false;
       $('#btnRepair').disabled = false;
       $('#btnRepair').textContent = '开始修复';
@@ -496,11 +510,11 @@ function onWorkerMessage(e) {
   } else if (m.type === 'repaired') {
     state.workerReady = true;
     renderResult(m.diag, m.logs, m.advice);
-    state.after = { pos: m.preview.pos, nFaces: m.preview.nFaces };
+    state.after = { pos: m.preview.pos, nFaces: m.preview.nFaces, bounds: m.preview.bounds || null };
     state.basePositions = m.preview.pos;
     setActiveView('after');                    // 按钮跟着切，别停在「修复前」
     // 修复完成自动切到修复后时保持同一观察方向/距离，方便和修复前直接对照。
-    showTriangles(m.preview.pos, null, 'after', true);
+    showTriangles(m.preview.pos, null, 'after', true, false, m.preview.bounds || null);
 
     // 下载按钮统一走 exportWithTransform：带变换参数时按变换导出
     const stl = new Blob([m.stl], { type: 'model/stl' });

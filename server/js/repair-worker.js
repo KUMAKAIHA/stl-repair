@@ -317,15 +317,28 @@ function buildPreview(mesh) {
   }
   const v = mm.verts, f = mm.faces;
   const nf = f.length / 3 | 0;
+  // 在 Worker 里顺便算出包围盒并原地居中：主线程拿到后可直接建 GPU 缓冲，
+  // 不再对几百万顶点执行 computeBoundingBox + translate 两遍大循环
+  // （Safari 主线程会因此从收到预览一直卡到载入结束）。
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  const nv = v.length / 3 | 0;
+  for (let i = 0; i < nv; i++) {
+    const x = v[i * 3], y = v[i * 3 + 1], z = v[i * 3 + 2];
+    if (x < x0) x0 = x; if (x > x1) x1 = x;
+    if (y < y0) y0 = y; if (y > y1) y1 = y;
+    if (z < z0) z0 = z; if (z > z1) z1 = z;
+  }
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, cz = (z0 + z1) / 2;
   const pos = new Float32Array(nf * 9);
   for (let i = 0; i < nf; i++) {
     const a = f[i * 3] * 3, b = f[i * 3 + 1] * 3, c = f[i * 3 + 2] * 3;
     const o = i * 9;
-    pos[o] = v[a]; pos[o + 1] = v[a + 1]; pos[o + 2] = v[a + 2];
-    pos[o + 3] = v[b]; pos[o + 4] = v[b + 1]; pos[o + 5] = v[b + 2];
-    pos[o + 6] = v[c]; pos[o + 7] = v[c + 1]; pos[o + 8] = v[c + 2];
+    pos[o] = v[a] - cx; pos[o + 1] = v[a + 1] - cy; pos[o + 2] = v[a + 2] - cz;
+    pos[o + 3] = v[b] - cx; pos[o + 4] = v[b + 1] - cy; pos[o + 5] = v[b + 2] - cz;
+    pos[o + 6] = v[c] - cx; pos[o + 7] = v[c + 1] - cy; pos[o + 8] = v[c + 2] - cz;
   }
-  return { pos, nFaces: nf, fullFaces: nf0, simplified };
+  return { pos, nFaces: nf, fullFaces: nf0, simplified,
+    bounds: { centered: true, size: [x1 - x0, y1 - y0, z1 - z0], center: [cx, cy, cz] } };
 }
 
 /** 轻量检查：有无重复面 / 退化面（一次遍历，不建额外大数组） */
