@@ -1388,81 +1388,65 @@ export function reorientCoherently(mesh) {
     }
   }
 
-  // 4) 为每个位置找同键段的起点（方便 O(1) 取整段）
-  const segStartOf = new Uint32Array(m);
+  // 4) 只为恰好两个面共享的边建立对向槽位；非流形边不传播朝向。
+  const pair = new Int32Array(m).fill(-1);
   {
     let i = 0;
     while (i < m) {
       const lo = eLo[order[i]], hi = eHi[order[i]];
-      let j = i;
-      while (j + 1 < m &&
-             eLo[order[j + 1]] === lo && eHi[order[j + 1]] === hi) j++;
-      for (let q = i; q <= j; q++) segStartOf[q] = i;
-      i = j + 1;
+      let j = i + 1;
+      while (j < m && eLo[order[j]] === lo && eHi[order[j]] === hi) j++;
+      if (j - i === 2) { pair[order[i]] = order[i + 1]; pair[order[i + 1]] = order[i]; }
+      i = j;
     }
   }
 
-  // 5) BFS 传播朝向
+  // 5) BFS 传播朝向。每条原始有向边按 parity = flipped[f] XOR sameOriginalDirection。
+  // 旧实现基于“已翻面后的端点”继续比较，父面 flipped=1 时会把邻居重复取反，
+  // 导致茶壶3处冲突修后变6处；这里全程用原始面槽位与翻转奇偶计算，传输可逆。
   const flipped = new Uint8Array(nf);
   const visited = new Uint8Array(nf);
   const queue = new Int32Array(nf);
   let comps = 0;
-
-  const vAt = (f, slot) => {
-    // slot 0:a 1:b 2:c；翻面后 b/c 交换
-    const a = faces[f * 3], b = faces[f * 3 + 1], c = faces[f * 3 + 2];
-    if (!flipped[f]) return slot === 0 ? a : (slot === 1 ? b : c);
-    return slot === 0 ? a : (slot === 1 ? c : b);
-  };
-
   for (let seed = 0; seed < nf; seed++) {
     if (visited[seed]) continue;
     comps++;
     visited[seed] = 1;
+    flipped[seed] = 0;
     let head = 0, tail = 0;
     queue[tail++] = seed;
     while (head < tail) {
       const f = queue[head++];
       for (let slot = 0; slot < 3; slot++) {
-        const u = vAt(f, slot);
-        const v = vAt(f, (slot + 1) % 3);
-        const lo = u < v ? u : v, hi = u < v ? v : u;
-        const k = f * 3 + slot;
-        // 找到这条边在排序数组中的位置（用 int64 键二分太重，这里直接哈希查）
-        let anchor = -1;
-        {
-          let a = bucket[lo], b = bucket[lo + 1];
-          while (a < b) {
-            const mid = (a + b) >> 1;
-            const oh = eHi[order[mid]];
-            if (oh < hi) a = mid + 1;
-            else if (oh > hi) b = mid - 1;
-            else { anchor = mid; break; }
-          }
-        }
-        if (anchor < 0) continue;
-        const s = segStartOf[anchor];
-        let e = s;
-        while (e < m && eLo[order[e]] === lo && eHi[order[e]] === hi) e++;
-        // 非流形边（3 个及以上面共享）没有唯一的“另一侧”。跨过它传播
-        // 会把同一片曲面随机翻反：Rhino 模型 27 条非流形边导致 3687 个面
-        // 被翻，并制造 142 条同向的普通边。这里只沿恰好 2 个面的边传播。
-        if (e - s !== 2) continue;
-        for (let q = s; q < e; q++) {
-          const fi = order[q];
-          const g = eFace[fi];
-          if (g === f || visited[g]) continue;
-          // g 在该边上的方向
-          const gs = eSlot[fi];
-          const gu = vAt(g, gs), gv = vAt(g, (gs + 1) % 3);
-          if (gu === u && gv === v) flipped[g] = 1;   // 同向 → 翻转
+        const enc = f * 3 + slot;
+        const other = pair[enc];
+        if (other < 0) continue;
+        const g = Math.floor(other / 3), gs = other - g * 3;
+        // 原始面中这条边的方向（翻转前）
+        const fu = faces[enc], fv = faces[f * 3 + (slot + 1) % 3];
+        const gu = faces[g * 3 + gs], gv = faces[g * 3 + (gs + 1) % 3];
+        const sameOriginalDir = (gu === fu && gv === fv);
+        const want = sameOriginalDir ? (flipped[f] ^ 1) : flipped[f];
+        if (!visited[g]) {
           visited[g] = 1;
+          flipped[g] = want;
           queue[tail++] = g;
         }
       }
     }
   }
 
+  // 统计无法靠翻面消除的绕向障碍（非可定向柄/扭转）。每条普通边只数一次。
+  let conflicts = 0;
+  for (let enc = 0; enc < m; enc++) {
+    const other = pair[enc];
+    if (other < 0 || enc >= other) continue;
+    const f = Math.floor(enc / 3), slot = enc - f * 3;
+    const g = Math.floor(other / 3), gs = other - g * 3;
+    const same = faces[g * 3 + gs] === faces[enc] && faces[g * 3 + (gs + 1) % 3] === faces[f * 3 + (slot + 1) % 3];
+    const want = same ? (flipped[f] ^ 1) : flipped[f];
+    if (flipped[g] !== want) conflicts++;
+  }
   let flippedFaces = 0;
   const outF = Uint32Array.from(faces);
   for (let f = 0; f < nf; f++) {
@@ -1473,7 +1457,50 @@ export function reorientCoherently(mesh) {
       flippedFaces++;
     }
   }
-  return { mesh: { verts, faces: outF }, flippedFaces, components: comps };
+  return { mesh: { verts, faces: outF }, flippedFaces, components: comps, conflicts };
+}
+
+/**
+ * 非可定向连通面的通用处理：单纯翻面无法消除扭转边时，删去残余冲突边
+ * 邻接的极少量面以切开扭转，再拆分边界捏合顶点并补回小口。
+ * 适用于闭合高亏格网格的局部莫比乌斯式缺陷；正常可定向网格不会进入此路径。
+ */
+export function cutNonOrientableWinding(mesh) {
+  const r = reorientCoherently(mesh);
+  if (r.conflicts === 0) return { mesh: r.mesh, flippedFaces: r.flippedFaces, removedFaces: 0, split: 0, filled: 0 };
+  const out = r.mesh, F = out.faces, nf = F.length / 3 | 0;
+  const em = new Map();
+  for (let f = 0; f < nf; f++) {
+    for (let s = 0; s < 3; s++) {
+      const u = F[f * 3 + s], v = F[f * 3 + (s + 1) % 3];
+      const lo = u < v ? u : v, hi = u < v ? v : u;
+      const key = lo * P26 + hi;
+      let a = em.get(key);
+      if (!a) { a = []; em.set(key, a); }
+      a.push({ f, u, v });
+    }
+  }
+  const drop = new Uint8Array(nf);
+  let removedFaces = 0;
+  for (const a of em.values()) {
+    if (a.length === 2 && a[0].u === a[1].u && a[0].v === a[1].v) {
+      for (const x of a) if (!drop[x.f]) { drop[x.f] = 1; removedFaces++; }
+    }
+  }
+  if (!removedFaces) return { mesh: out, flippedFaces: r.flippedFaces, removedFaces: 0, split: 0, filled: 0 };
+  const kept = new Uint32Array((nf - removedFaces) * 3);
+  let q = 0;
+  for (let f = 0; f < nf; f++) {
+    if (drop[f]) continue;
+    kept[q++] = F[f * 3]; kept[q++] = F[f * 3 + 1]; kept[q++] = F[f * 3 + 2];
+  }
+  let m = compactVertices({ verts: out.verts, faces: kept });
+  const sp = splitNonManifoldVertices(m);
+  m = sp.mesh;
+  const fr = fillHoles(m);
+  const filled = (fr.filled || 0) + (fr.pinholes || 0);
+  if (fr.mesh) m = fr.mesh;
+  return { mesh: m, flippedFaces: r.flippedFaces, removedFaces, split: sp.split || 0, filled };
 }
 
 /* ------------------------------------------------------------------ */

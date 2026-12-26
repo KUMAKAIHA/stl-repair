@@ -156,19 +156,20 @@ self.onmessage = async (e) => {
       }
       if (opt.normals) {
         progress('repair', 62, '统一法向');
-        // 快速路径：已水密且体积为正，说明朝向已经正确，不必做 O(n log n) 的 BFS
-        const es = core.edgeStats(mesh);
-        const vol = core.volume(mesh);
-        if (es.boundaryCount === 0 && es.nonmanifoldCount === 0 && vol > 0) {
-          logs.push('法向已正确（水密且体积为正），跳过朝向一致化');
-        } else {
-          let r = core.reorientCoherently(mesh);
-          if (r.flippedFaces) logs.push(`朝向一致化：翻正 ${r.flippedFaces.toLocaleString()} 个面`);
-          mesh = r.mesh;
-          r = core.fixNormals(mesh);
-          if (r.flippedComps) logs.push(`按壳体翻正 ${r.flippedComps} 个壳体`);
-          mesh = r.mesh;
+        // 不能用水密+总体积为正来推断绕向正确：一个水密模型局部仍有
+        // 反向相邻面片时总体积仍为正。茶壶导出件仅3条冲突边即被 Bambu Studio
+        // 报反向面片。因此始终做绕向一致化，再按连通壳体有符号体积翻正。
+        let rn = core.reorientCoherently(mesh);
+        if (rn.flippedFaces) logs.push(`朝向一致化：翻正 ${rn.flippedFaces.toLocaleString()} 个面`);
+        mesh = rn.mesh;
+        if (rn.conflicts > 0) {
+          const cut = core.cutNonOrientableWinding(mesh);
+          if (cut.removedFaces) logs.push(`检测到 ${rn.conflicts.toLocaleString()} 条不可定向绕向障碍：切开冲突处 ${cut.removedFaces.toLocaleString()} 个面，拆边界捏合顶点 ${cut.split} 个，补回 ${cut.filled} 处小口`);
+          mesh = cut.mesh;
         }
+        rn = core.fixNormals(mesh);
+        if (rn.flippedComps) logs.push(`按壳体翻正 ${rn.flippedComps} 个壳体`);
+        mesh = rn.mesh;
       }
       if (opt.bodies) {
         progress('repair', 78, '清理碎片壳体');
