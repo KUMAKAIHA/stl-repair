@@ -488,7 +488,7 @@ def _fill_holes_arrays(v: np.ndarray, f: np.ndarray, log):
     return v2, f2, filled
 
 
-def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
+def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """尝试保形修复。成功返回 {'before': Trimesh, 'mesh': Trimesh, 'meta': dict}；失败 None。"""
     if len(mesh.faces) > SMART_MAX_FACES or len(mesh.faces) == 0:
         return None
@@ -756,6 +756,26 @@ def try_smart_repair(mesh: trimesh.Trimesh, log) -> Optional[Dict[str, Any]]:
             except Exception as exc:
                 log(f"服务器重型候选跳过：{type(exc).__name__}: {exc}")
         arb = ge.arbitrate_candidates(before, candidates)
+        # 服务器严格超集兜底：若本地同源/本地保形/MeshFix 仍没有可交付的闭合结果
+        # （或保真评分明显差），自动增加只存在于服务器的连续隐式重建候选。
+        # 它不依赖前端先勾选体素；所有候选仍走同一形状闸门与评分。
+        if arb["mesh"] is before or not arb["report"]["closed"] or arb["score"] > 0.90:
+            try:
+                import time as _time
+                from implicit_rebuild import implicit_rebuild
+                t_ir = _time.time()
+                ir_opts = dict(opts or {})
+                ir = implicit_rebuild(before, ir_opts, log)
+                ir_rep = ge.geometry_report(ir)
+                ir_ok, ir_reasons = ge.geometry_gate(base_rep, ir_rep)
+                log(f"服务器独立候选 implicit_detail_reconstruction：{len(ir.faces):,} 面，"
+                    f"水密流形={ir_rep['closed']}，绕向冲突={ir_rep.get('winding_conflicts', 0)}，"
+                    f"形状闸门={'通过' if ir_ok else '未过(' + ','.join(ir_reasons) + ')'}"
+                    f"（{_time.time()-t_ir:.1f}s）")
+                candidates.append(("implicit_detail_reconstruction", ir))
+                arb = ge.arbitrate_candidates(before, candidates)
+            except Exception as _ire:
+                log(f"服务器隐式重建候选跳过：{type(_ire).__name__}: {_ire}")
         best = arb["mesh"]
         for d in arb["decisions"]:
             if d["name"] != "original":

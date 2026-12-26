@@ -2422,62 +2422,27 @@ def _should_voxel_fallback(mesh: trimesh.Trimesh, sev: Dict[str, float],
 
 def _voxel_rebuild_auto(mesh: trimesh.Trimesh, opts: Dict,
                         log: Callable[[str], None]) -> trimesh.Trimesh:
-    """自适应体素重建：按面数预算选分辨率，保证结果封闭。"""
-    diag = float(np.linalg.norm(mesh.extents)) or 1.0
-    budget = int(opts.get("voxel_max_faces") or 600_000)
-
-    # 分辨率从粗到细试；面数随 div² 增长，先估再验
-    for div in (120, 180, 240, 320, 420, 500):
-        pitch = diag / div
-        try:
-            vg = mesh.voxelized(pitch=pitch).fill()
-            out = vg.marching_cubes
-            if len(out.faces) == 0:
-                continue
-            out = out.copy()
-            out.apply_transform(vg.transform)
-
-            ok = False
-            try:
-                ok = bool(out.is_watertight) and bool(out.is_winding_consistent)
-            except Exception:
-                pass
-            if not ok:
-                continue
-
-            over = len(out.faces) > budget
-            log(f"体素重建 div={div}（pitch={pitch:.5f}）："
-                f"{len(out.faces):,} 面，封闭={ok}"
-                + ("，超出预算将采用上一档" if over else ""))
-            if not over:
-                return out
-            # 超预算就停在前一档（外层已保存）
-        except Exception as exc:
-            log(f"体素重建 div={div} 失败：{exc}")
-            continue
-    return mesh
+    """兼容入口：使用连续隐式曲面重建（不再走粗二值体素）。"""
+    return _voxel_remesh(mesh, opts, log)
 
 
 def _voxel_remesh(mesh: trimesh.Trimesh, opts: Dict, log: Callable[[str], None]) -> trimesh.Trimesh:
-    diag = float(np.linalg.norm(mesh.extents)) or 1.0
-    pitch = float(opts.get("voxel_pitch") or 0.0)
-    if pitch <= 0:
-        pitch = diag / 320.0
+    """保细节隐式重建：连续距离场 + 可信切平面外推 + 零等值面。
+
+    旧实现用固定 div≤320 的二值占据 marching cubes，必然产生格子台阶；
+    现委托 implicit_rebuild，不再使用二值占据直接描边。
+    """
     try:
-        vg = mesh.voxelized(pitch=pitch)
-        vg = vg.fill()
-        out = vg.marching_cubes
-        if len(out.faces) == 0:
-            raise RepairError("体素重建结果为空")
-        # 关键：marching_cubes 返回的是体素索引坐标，必须套上体素网格的变换，
-        # 否则模型会被平移/缩放错位（实测原 bounds 10×4×2 会变成 185³）
-        out = out.copy()
-        out.apply_transform(vg.transform)
-        log(f"体素重建完成：pitch={pitch:.4f}，{len(out.faces):,} 面")
+        from implicit_rebuild import implicit_rebuild
+        out = implicit_rebuild(mesh, opts, log)
+        if out is None or len(out.faces) == 0:
+            raise RepairError("隐式重建结果为空")
+        out.metadata["rebuild_engine"] = "continuous_implicit_mls_sdf"
+        log(f"保细节隐式重建完成：{len(out.faces):,} 面")
         return out
     except Exception as exc:
-        log(f"体素重建失败（跳过）：{exc}")
-        return mesh
+        log(f"保细节隐式重建失败：{type(exc).__name__}: {exc}")
+        raise RepairError(f"保细节隐式重建失败：{exc}") from exc
 
 
 def _decimate(mesh: trimesh.Trimesh, target: int, log: Callable[[str], None]) -> trimesh.Trimesh:
@@ -2608,7 +2573,7 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     if _can_smart:
         try:
             from smart_repair import try_smart_repair
-            _smart = try_smart_repair(mesh, log)
+            _smart = try_smart_repair(mesh, log, opts)
         except Exception as _sexc:
             log(f"保形修复模块异常，回退旧管线：{type(_sexc).__name__}: {_sexc}")
             _smart = None
@@ -2875,17 +2840,17 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
                     f"{sev['nonmanifold']} 条非流形边），"
                     f"补洞后仍残留 {sev_after['boundary']} 条边界边，"
                     f"常规补洞无法封闭。"
-                    f"可勾选「体素重建」再修一次获得封闭网格 —— "
-                    f"注意它会磨平曲面细节（锐边、铭文、薄壁会变圆钝），"
-                    f"请在切片软件里确认后再决定。"
+                    f"可勾选「保细节隐式重建」再修一次：它保留可信表面，"
+                    f"在缺口处用邻域切平面连续外推并生成光滑水密曲面，"
+                    f"不再产生粗体素台阶；极小纹理仍可能被平滑，请在预览确认。"
                 ),
             }
-            log("已生成体素重建建议（未自动执行，需用户勾选）")
+            log("已生成保细节隐式重建建议（未自动执行，需用户勾选）")
 
     if _count_edges(m)[0]:
         log(f"收尾后仍有 {_count_edges(m)[0]} 条边界边")
     if opts.get("voxel_remesh"):
-        step(74, "体素重建")
+        step(74, "连续隐式重建")
         m = _voxel_remesh(m, opts, log)
     if opts.get("smooth_iters", 0):
         step(78, "平滑")

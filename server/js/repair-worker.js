@@ -202,7 +202,7 @@ self.onmessage = async (e) => {
           parts: diag.bodies || 1, nonmanifold: nm, boundary: bnd,
           message: `本地模式修复后仍有 ${bnd} 条边界边、${nm} 条非流形边。` +
             '服务器模式可使用 MeshFix/MeshLab 等额外候选继续修复；' +
-            '点击下方按钮会自动切换到服务器并上传当前原始文件，不会自动做体素重建。',
+            '点击下方按钮会自动切换到服务器并上传当前原始文件，不会自动开启隐式重建。',
         };
         logs.push('已生成服务器进阶修复建议（将自动上传原始文件继续尝试）');
       }

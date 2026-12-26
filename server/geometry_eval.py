@@ -16,7 +16,7 @@ def geometry_report(mesh: trimesh.Trimesh) -> Dict[str, Any]:
     if nf == 0 or len(v) == 0:
         return {"faces": 0, "area": 0.0, "volume": 0.0, "maxFace": 0.0,
                 "ext": np.zeros(3), "diagonal": 0.0, "degenerate": 0,
-                "boundary": 0, "nonmanifold": 0, "closed": False}
+                "boundary": 0, "nonmanifold": 0, "winding_conflicts": 0, "closed": False}
     t = v[f]
     cr = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
     ar = 0.5 * np.linalg.norm(cr, axis=1)
@@ -29,22 +29,37 @@ def geometry_report(mesh: trimesh.Trimesh) -> Dict[str, Any]:
     a, b, c = f[:, 0], f[:, 1], f[:, 2]
     lo = np.concatenate([np.minimum(a, b), np.minimum(b, c), np.minimum(c, a)])
     hi = np.concatenate([np.maximum(a, b), np.maximum(b, c), np.maximum(c, a)])
-    _, counts = np.unique(lo * nv + hi, return_counts=True)
-    boundary = int((counts == 1).sum())
-    nonmanifold = int((counts > 2).sum())
+    # 带方向的公共边统计：服务器独立于本地 Worker 检出局部反向相邻面片。
+    keys = lo * nv + hi
+    order = np.argsort(keys, kind="stable")
+    sk = keys[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(sk) != 0) + 1]
+    ends = np.r_[starts[1:], len(sk)]
+    sizes = ends - starts
+    boundary = int((sizes == 1).sum())
+    nonmanifold = int((sizes > 2).sum())
+    src = np.concatenate([a, b, c])
+    dst = np.concatenate([b, c, a])
+    forward = (src < dst)[order]
+    two = sizes == 2
+    s2 = starts[two]
+    winding_conflicts = int((forward[s2] == forward[s2 + 1]).sum())
     eps = max(diag * diag * 1e-18, 1e-22)
     degenerate = int((ar <= eps).sum())
-    closed = bool(nf > 0 and boundary == 0 and nonmanifold == 0
+    closed = bool(nf > 0 and boundary == 0 and nonmanifold == 0 and winding_conflicts == 0
                   and degenerate == 0 and area > 0 and vol > 0)
     return {"faces": nf, "area": area, "volume": vol, "maxFace": max_face,
             "ext": ext, "diagonal": diag, "degenerate": degenerate,
-            "boundary": boundary, "nonmanifold": nonmanifold, "closed": closed}
+            "boundary": boundary, "nonmanifold": nonmanifold,
+            "winding_conflicts": winding_conflicts, "closed": closed}
 
 
 def geometry_gate(base: Dict[str, Any], cand: Dict[str, Any]) -> Tuple[bool, List[str]]:
     reasons: List[str] = []
     if cand["faces"] <= 0 or not (cand["area"] > 0):
         reasons.append("empty-or-zero-area")
+    if cand.get("winding_conflicts", 0) > 0:
+        reasons.append(f"winding-conflicts:{cand['winding_conflicts']}")
     ar = cand["area"] / max(base["area"], 1e-300)
     if not (0.80 <= ar <= 1.25):
         reasons.append(f"area-ratio:{ar:.3f}")

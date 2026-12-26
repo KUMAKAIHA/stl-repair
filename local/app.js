@@ -568,23 +568,23 @@ function renderResult(d, logs, advice) {
 
   /*
    * 修复建议（不自动执行）。
-   * 体素重建能强行封闭碎裂模型，但会把曲面细节磨平 ——
-   * 锐边、铭文、薄壁都会变圆钝，所以只提示，由用户自己决定。
+   * 保细节隐式重建用邻域切平面连续外推封闭缺口；不再输出粗体素台阶。
+   * 极小纹理仍可能被平滑，所以只提示，由用户自己决定。
    */
   const advBox = $('#repairAdvice');
   if (advBox) {
     if (advice && (advice.kind === 'voxel_suggest' || advice.kind === 'server_suggest')) {
       const toServer = advice.kind === 'server_suggest';
       advBox.innerHTML = `
-        <b>${toServer ? '建议：转到服务器继续修复' : '建议：可尝试「体素重建」'}</b>
+        <b>${toServer ? '建议：转到服务器继续修复' : '建议：可尝试「保细节隐式重建」'}</b>
         <p>${advice.message}</p>
         <p class="adv-note">
           ${toServer
             ? '将自动切换到服务器模式并上传当前原始文件，使用更强的候选继续尝试，无需重新选择文件。'
-            : '体素重建是把模型重新"体素化"再生成曲面，<b>会磨平锐边、铭文和薄壁细节</b>，无法撤销。建议先下载当前结果在切片软件里对比，再决定是否重建。'}
+            : '连续隐式重建保留可信原表面，在缺口处按邻域切平面平滑推测封闭，<b>不再产生粗体素马赛克</b>；极小纹理仍可能被平滑，建议预览确认后再导出。'}
         </p>
         <button type="button" id="btnApplyVoxel" class="ghost-btn">
-          ${toServer ? '转到服务器并自动上传修复' : '勾选体素重建并重新修复'}
+          ${toServer ? '转到服务器并自动上传修复' : '勾选保细节隐式重建并重新修复'}
         </button>`;
       advBox.classList.remove('hidden');
       const btn = $('#btnApplyVoxel');
@@ -915,6 +915,7 @@ const SERVER_STAGES = {
   '清理碎片壳体': '清理碎片壳体',
   '清理封口产生的退化面': '清理退化面',
   '体素重建': '体素重建',
+  '连续隐式重建': '连续隐式重建',
   '平滑': '平滑',
   '减面': '减面',
   '导出': '导出文件',
