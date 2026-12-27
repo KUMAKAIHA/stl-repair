@@ -89,10 +89,27 @@ def run_repair_task(job_id: str, path: str, filename: str,
         options = dict(options or {})
         options.setdefault("mem_cap_gb", mem_limit_gb)
     t0 = time.time()
+    _last_progress = {"pct": 2, "stage": "读取文件"}
     write_progress(outdir, 2, "读取文件", t0)
 
     def _on_progress(pct: int, stage: str) -> None:
+        _last_progress["pct"] = int(pct)
+        _last_progress["stage"] = str(stage)
         write_progress(outdir, pct, stage, t0)
+
+    # 心跳：重算法（MeshFix/MeshLab/C++）单阶段可能运行数分钟且不回调。
+    # 独立线程每秒刷新 elapsed（不改阶段/百分比），前端能持续显示“已用 N 秒”，
+    # 不会把仍在计算的服务器修复误判成卡在解析中。
+    import threading
+    _stop_heartbeat = threading.Event()
+    def _heartbeat():
+        while not _stop_heartbeat.wait(1.0):
+            write_progress(outdir, _last_progress["pct"], _last_progress["stage"], t0)
+    _hb_thread = threading.Thread(target=_heartbeat, name="repair-progress-heartbeat", daemon=True)
+    _hb_thread.start()
+    def _stop_hb():
+        _stop_heartbeat.set()
+        _hb_thread.join(timeout=2.0)
 
     try:
         result = mr.repair(path, filename, options, progress=_on_progress)
@@ -106,6 +123,7 @@ def run_repair_task(job_id: str, path: str, filename: str,
             "elapsed": round(time.time() - t0, 2),
         }
         _write_json(os.path.join(outdir, "result.json"), payload)
+        _stop_hb()
         return payload
     except Exception as exc:  # 任何异常都转成结构化结果，父进程好处理
         payload = {
@@ -115,6 +133,7 @@ def run_repair_task(job_id: str, path: str, filename: str,
             "elapsed": round(time.time() - t0, 2),
         }
         _write_json(os.path.join(outdir, "result.json"), payload)
+        _stop_hb()
         return payload
 
     out = {}
@@ -132,6 +151,7 @@ def run_repair_task(job_id: str, path: str, filename: str,
                    "trace": traceback.format_exc()[-2000:],
                    "elapsed": round(time.time() - t0, 2)}
         _write_json(os.path.join(outdir, "result.json"), payload)
+        _stop_hb()
         return payload
 
     # 顺手生成「修复后」渲染几何缓存，前端点开即秒显示。
@@ -194,6 +214,7 @@ def run_repair_task(job_id: str, path: str, filename: str,
         # 修复建议（如体素重建）：透传给前端显示，不自动执行
         "advice": _keep_advice,
     })
+    _stop_hb()
     write_progress(outdir, 100, "完成", t0)
     _write_json(os.path.join(outdir, "result.json"), out)
     return out

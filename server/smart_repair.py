@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import trimesh
@@ -488,12 +488,17 @@ def _fill_holes_arrays(v: np.ndarray, f: np.ndarray, log):
     return v2, f2, filled
 
 
-def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] = None,
+                     progress: Optional[Callable[[int, str], None]] = None) -> Optional[Dict[str, Any]]:
     """尝试保形修复。成功返回 {'before': Trimesh, 'mesh': Trimesh, 'meta': dict}；失败 None。"""
     if len(mesh.faces) > SMART_MAX_FACES or len(mesh.faces) == 0:
         return None
     v = np.asarray(mesh.vertices, dtype=np.float64)
     f = np.asarray(mesh.faces, dtype=np.int64)
+    def report(pct: int, stage: str) -> None:
+        if progress:
+            progress(int(pct), str(stage))
+    report(5, "自适应焊接与服务器独立诊断")
     area_raw = _tri_area_sum(v, f)
     max_raw = _max_face_area(v, f)
     try:
@@ -550,7 +555,9 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
         js_gate_ok = False
         js_rep_value = None
         # 始终先运行本地同源 worker 候选（规模在本地可处理范围内）。
+        report(15, "服务器候选：同源内核复验")
         js_candidate = _js_local_candidate(before)
+        report(25, "同源内核复验完成，检查深度缺陷")
         if js_candidate is not None:
             js_rep_value = ge.geometry_report(js_candidate)
             _jg, _ = ge.geometry_gate(base_rep, js_rep_value)
@@ -567,6 +574,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
             try:
                 import pymeshfix
                 t_fast = time.time()
+                report(30, "服务器候选：MeshFix 直接修复")
                 mf_fast = pymeshfix.MeshFix(
                     np.asarray(before.vertices, dtype=np.float64),
                     np.asarray(before.faces, dtype=np.int32))
@@ -610,6 +618,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
             try:
                 import pymeshfix
                 t_st = time.time()
+                report(45, "服务器候选：限孔预修 + MeshFix 重建")
                 mf0 = pymeshfix.MeshFix(
                     np.asarray(before.vertices, dtype=np.float64),
                     np.asarray(before.faces, dtype=np.int32))
@@ -653,6 +662,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
             except Exception as exc_st:
                 log(f"重型预选候选跳过：{type(exc_st).__name__}: {exc_st}")
         v, f = _remove_duplicate_faces(v, f, log)
+        report(55, "服务器保形候选：去重、拆捏合顶点与补洞")
         # 只删面积数值为零的面；不能用旧的 diag²×1e-12 阈值删细长支撑面。
         t = v[f]
         ar = 0.5 * np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
@@ -706,6 +716,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
                 arr_f = np.asarray(before.faces, dtype=np.int32)
                 # 候选 A：精确焊接原拓扑上直接 MeshFix。杯子证明它最保形。
                 t_mf = time.time()
+                report(68, "服务器重型候选：精细 MeshFix 仲裁")
                 if fast_candidate is not None:
                     direct = fast_candidate
                     dr = ge.geometry_report(direct)
@@ -756,6 +767,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
             except Exception as exc:
                 log(f"服务器重型候选跳过：{type(exc).__name__}: {exc}")
         arb = ge.arbitrate_candidates(before, candidates)
+        report(82, "候选几何评分与验收")
         # 服务器严格超集兜底：若本地同源/本地保形/MeshFix 仍没有可交付的闭合结果
         # （或保真评分明显差），自动增加只存在于服务器的连续隐式重建候选。
         # 它不依赖前端先勾选体素；所有候选仍走同一形状闸门与评分。
@@ -764,6 +776,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
                 import time as _time
                 from implicit_rebuild import implicit_rebuild
                 t_ir = _time.time()
+                report(86, "候选：保细节连续隐式重建（推断封闭）")
                 ir_opts = dict(opts or {})
                 ir = implicit_rebuild(before, ir_opts, log)
                 ir_rep = ge.geometry_report(ir)
@@ -777,6 +790,7 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
             except Exception as _ire:
                 log(f"服务器隐式重建候选跳过：{type(_ire).__name__}: {_ire}")
         best = arb["mesh"]
+        report(94, "候选仲裁完成，生成结果")
         for d in arb["decisions"]:
             if d["name"] != "original":
                 log(f"候选仲裁 {d['name']}：采用={d['accepted']}，评分={d.get('score', 0):.3f}")

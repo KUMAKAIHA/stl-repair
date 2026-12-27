@@ -2573,7 +2573,7 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
     if _can_smart:
         try:
             from smart_repair import try_smart_repair
-            _smart = try_smart_repair(mesh, log, opts)
+            _smart = try_smart_repair(mesh, log, opts, progress)
         except Exception as _sexc:
             log(f"保形修复模块异常，回退旧管线：{type(_sexc).__name__}: {_sexc}")
             _smart = None
