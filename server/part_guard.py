@@ -67,7 +67,9 @@ def _is_retained(p: Dict[str, Any], candidates: List[trimesh.Trimesh]) -> bool:
                 # 开口壳体体积没有确定意义，按其真实表面积核对；MeshFix
                 # 常把开口壶嘴/把手直接舍弃，不能仅因 q 闭合就认为保留。
                 qa = float(q.area)
-                if qa > 0 and abs(qa - p["area"]) <= max(p["area"] * 0.10, 1e-9):
+                # 开口件修复后可能补上明显面积的新封口（壶把手实测 +21%），
+                # 仍属同一零件；质心邻近已先约束空间，再用较宽的封口增长区间。
+                if qa > 0 and abs(qa - p["area"]) <= max(p["area"] * 0.75, 1e-9):
                     return True
         except Exception:
             continue

@@ -19,6 +19,48 @@ import numpy as np
 import trimesh
 import geometry_eval as ge
 
+
+def _finish_closed_shells(candidate, log):
+    """分壳体收尾：剔除 float32 数值残渣，逐壳体翻正；显著壳体必须全部闭合。
+
+    本地近流形补洞后可能出现：各真实壳体已经闭合，但附带 4 面/1e-4mm³ 的数值
+    残渣导致整网格非流形，且补出的开口件 signed volume 为负。这里只做拓扑
+    收尾，不重采样表面。任何显著壳体不闭合则返回 None，交给其他候选。
+    """
+    try:
+        if candidate.is_watertight and candidate.is_winding_consistent and float(candidate.volume) > 0:
+            return candidate
+        parts = candidate.split(only_watertight=False)
+        if not parts:
+            return None
+        vols = [abs(float(p.volume)) if len(p.faces) else 0.0 for p in parts]
+        vmax = max(vols) if vols else 0.0
+        num_tol = vmax * (2.0 ** -23)
+        keep = []
+        dropped = []
+        for p, vv in zip(parts, vols):
+            if vv <= num_tol:
+                dropped.append((len(p.faces), vv))
+                continue
+            if not (p.is_watertight and p.is_winding_consistent):
+                return None
+            q = p.copy()
+            if float(q.volume) < 0:
+                q.invert()
+            keep.append(q)
+        if not keep:
+            return None
+        out = trimesh.util.concatenate(keep) if len(keep) > 1 else keep[0]
+        if not (out.is_watertight and out.is_winding_consistent and float(out.volume) > 0):
+            return None
+        log(f"分壳体收尾：剔除 {len(dropped)} 个 float32 数值残渣（"
+            + "、".join(f"{n}面/{v:.3g}mm³" for n, v in dropped) + "），"
+            f"翻正朝内壳体并保留 {len(keep)} 个闭合实体")
+        return out
+    except Exception as exc:
+        log(f"分壳体收尾跳过：{type(exc).__name__}: {exc}")
+        return None
+
 # 不设硬编码面数上限；旧值曾把 199 万面茶壶挡在同源本地候选与保形流程之外。
 SMART_MAX_FACES = float("inf")
 _PACK = 67108864.0   # 2^26，与本地 JS 的边键一致（顶点数 < 6700 万）
@@ -557,6 +599,12 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
         # 始终先运行本地同源 worker 候选（规模在本地可处理范围内）。
         report(15, "服务器候选：同源内核复验")
         js_candidate = _js_local_candidate(before)
+        if js_candidate is not None:
+            # 本地候选的各真实壳体可能已闭合，但整体被数值残渣/朝内壳体拖成
+            # 非流形。先做纯拓扑分壳体收尾，再参与统一几何评分。
+            _js_finished = _finish_closed_shells(js_candidate, log)
+            if _js_finished is not None:
+                js_candidate = _js_finished
         report(25, "同源内核复验完成，检查深度缺陷")
         if js_candidate is not None:
             js_rep_value = ge.geometry_report(js_candidate)
