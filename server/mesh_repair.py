@@ -2591,6 +2591,20 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
             f"避免载入阶段内存溢出）")
     mesh = convert_quads_to_tris(mesh)
     log(f"载入 {fmt}：{len(mesh.vertices):,} 顶点 / {len(mesh.faces):,} 面")
+    # 不可丢零件保护：除待修复的最大主体外，原始闭合、绕向一致、正体积的
+    # 独立实体先原样留存。候选清理/减面/重建若丢失它们，验收前直接补回；
+    # 只有用户显式选择“只保留最大壳体”时才跳过保护。
+    protected_parts = []
+    if not opts.get("keep_largest_only"):
+        try:
+            from part_guard import extract_protected_parts
+            protected_parts = extract_protected_parts(mesh)
+            if protected_parts:
+                log("零件保护：登记 " + str(len(protected_parts)) + " 个独立闭合原始零件（"
+                    + "、".join(f"{p['faces']}面/{p['volume']:.3g}mm³" for p in protected_parts)
+                    + "），候选不得丢失")
+        except Exception as _pe:
+            log(f"零件保护登记跳过：{type(_pe).__name__}: {_pe}")
 
     # 超大模型：先减面到可处理规模，否则内存直接爆。
     #
@@ -2859,6 +2873,12 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         # 已在载入阶段按用户目标减面，这里不再重复
         step(84, "减面")
         m = _decimate(m, int(opts["decimate_to"]), log)
+
+    # 所有路线交付前统一校验：丢失的原始闭合实体原样并回（不经过加密、
+    # 减面、平滑），保证零件数量、几何与体积不被任何候选静默牺牲。
+    if protected_parts:
+        from part_guard import restore_protected_parts
+        m, _restored = restore_protected_parts(m, protected_parts, log)
 
     m.remove_unreferenced_vertices()
     after = stats(m, deep=(len(m.faces) <= 2_000_000))
