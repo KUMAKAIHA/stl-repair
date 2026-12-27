@@ -768,10 +768,12 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
                 log(f"服务器重型候选跳过：{type(exc).__name__}: {exc}")
         arb = ge.arbitrate_candidates(before, candidates)
         report(82, "候选几何评分与验收")
-        # 服务器严格超集兜底：若本地同源/本地保形/MeshFix 仍没有可交付的闭合结果
-        # （或保真评分明显差），自动增加只存在于服务器的连续隐式重建候选。
+        # 服务器严格超集兜底：仅当本地同源/本地保形/MeshFix 仍没有可交付的闭合结果
+        # 时才自动增加只存在于服务器的连续隐式重建候选。已有闭合候选时不再
+        # 因评分偏高而擅自重建：隐式重建会改变表面/零件，应由用户明确勾选；
+        # 壶嘴/把手案例中 MeshFix 已闭合，旧条件 score>0.90 仍白跑70s并被拒绝。
         # 它不依赖前端先勾选体素；所有候选仍走同一形状闸门与评分。
-        if arb["mesh"] is before or not arb["report"]["closed"] or arb["score"] > 0.90:
+        if arb["mesh"] is before or not arb["report"]["closed"]:
             try:
                 import time as _time
                 from implicit_rebuild import implicit_rebuild

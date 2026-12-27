@@ -2600,7 +2600,7 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
             from part_guard import extract_protected_parts
             protected_parts = extract_protected_parts(mesh)
             if protected_parts:
-                log("零件保护：登记 " + str(len(protected_parts)) + " 个独立闭合原始零件（"
+                log("零件保护：登记 " + str(len(protected_parts)) + " 个独立原始零件（"
                     + "、".join(f"{p['faces']}面/{p['volume']:.3g}mm³" for p in protected_parts)
                     + "），候选不得丢失")
         except Exception as _pe:
