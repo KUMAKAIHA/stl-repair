@@ -48,7 +48,7 @@ DISK_MIN_FREE = int(os.environ.get("STLREPAIR_MIN_FREE", 5 * 1024 ** 3))
 #   REPAIR_ALGO_VERSION —— 修复算法版本（改补洞/法向/清理逻辑时 +1）
 # 两者任一变，旧缓存自动作废。
 GEO_CACHE_VERSION = "v4"   # v4: 预览面数 200万→32万，旧缓存作废
-REPAIR_ALGO_VERSION = "r23"  # r23: 分壳体拓扑收尾（剔float32残渣/逐壳翻正），本地闭合壳体候选参与仲裁，真正封好壶嘴把手；旧缓存作废
+REPAIR_ALGO_VERSION = "r24"  # r24: API契约收口——非法options拒绝、修复前后格式互转、重提清旧进度、上传即标算法版本支持复用；旧缓存作废
 # 子进程（spawn）需要同样的版本号来命名 geometry_after 缓存
 os.environ.setdefault("STLREPAIR_CACHE_VERSION", GEO_CACHE_VERSION)
 os.environ.setdefault("STLREPAIR_ALGO_VERSION", REPAIR_ALGO_VERSION)
@@ -57,6 +57,7 @@ ALLOWED_EXT = {".stl", ".obj"}
 
 app = FastAPI(
     title="STL/OBJ 在线修复",
+    version=REPAIR_ALGO_VERSION,
     docs_url="/api/docs",
     redoc_url=None,
     # 上传上限 1GB；Starlette 默认 multipart 只留 1MB 在内存里，其余落临时文件
@@ -435,6 +436,10 @@ async def upload(file: UploadFile = File(...)):
         "defects_before": mr.defects(st),
         "analyze_seconds": round(time.time() - t0, 2),
         "sha": digest,
+        # 上传完成即带算法版本：find_reusable 用它拒绝旧算法缓存。
+        # 此前只有提交修复时才写该字段，导致“上传→再上传同文件但尚未修复”
+        # 永远无法复用，重复上传白白新建任务占盘。
+        "algo_version": REPAIR_ALGO_VERSION,
     }
     write_meta(jid, meta)
     return meta
@@ -444,6 +449,14 @@ async def upload(file: UploadFile = File(...)):
 def repair(job_id: str, options: str = Form("{}")):
     """提交修复任务（异步）。立即返回，用 /api/repair/{id}/status 轮询进度。"""
     meta = read_meta(job_id)
+    # 契约：options 必须是合法 JSON 对象。此前解析失败被静默当作 {}，
+    # 客户端拼错参数仍收到 accepted，却按默认参数修复，属于危险假成功。
+    try:
+        _parsed_opts = json.loads(options or "{}")
+    except Exception as exc:
+        raise HTTPException(400, f"options 不是合法 JSON：{exc}")
+    if not isinstance(_parsed_opts, dict):
+        raise HTTPException(400, "options 必须是 JSON 对象，例如 {}")
 
     # 参数变更检测。
     #
@@ -458,12 +471,7 @@ def repair(job_id: str, options: str = Form("{}")):
             s = "{}"
         return _h.sha1(s.encode("utf-8")).hexdigest()[:12]
 
-    try:
-        _new_opts = json.loads(options or "{}")
-        if not isinstance(_new_opts, dict):
-            _new_opts = {}
-    except Exception:
-        _new_opts = {}
+    _new_opts = _parsed_opts
 
     if meta.get("status") == "repaired":
         # 除了 options，还要比对算法版本：算法变了旧结果就不再可信。
@@ -484,12 +492,7 @@ def repair(job_id: str, options: str = Form("{}")):
                 "queue_position": _runner.position(job_id),
                 "worker_state": _runner.state(job_id)}
 
-    try:
-        opts = json.loads(options or "{}")
-        if not isinstance(opts, dict):
-            opts = {}
-    except Exception:
-        opts = {}
+    opts = dict(_parsed_opts)
 
     raw = job_dir(job_id) / f"original{meta['ext']}"
     if not raw.exists():
@@ -593,6 +596,15 @@ def repair(job_id: str, options: str = Form("{}")):
             _rj.unlink()
     except Exception:
         pass
+    # 新任务不能继承上一次的 progress.json：否则客户端首轮轮询会读到旧
+    # 100%/“完成”，下一轮又跳回 15%，表现为进度倒退到上一次结果。
+    for _pk in ("progress.json", "progress.json.tmp"):
+        try:
+            _pp = job_dir(job_id) / _pk
+            if _pp.exists():
+                _pp.unlink()
+        except Exception:
+            pass
     meta.update({"status": "queued", "options": opts, "queued_at": time.time(),
                  "mem_estimate_gb": mem_gb})
     write_meta(job_id, meta)
@@ -753,12 +765,15 @@ def download(job_id: str, fmt: str = "stl",
     不带变换时仍走原来的磁盘文件 / 按需转 OBJ 路径。
     """
     meta = read_meta(job_id)
-    if meta.get("status") != "repaired":
-        raise HTTPException(409, "尚未完成修复")
     fmt = fmt.lower()
     if fmt not in ("stl", "obj"):
         raise HTTPException(400, "fmt 只能是 stl 或 obj")
-    which = "before" if which == "before" else "after"
+    if which not in ("before", "after"):
+        raise HTTPException(400, "which 只能是 before 或 after")
+    # 修复前原始模型在上传完成后就可下载/转换；只有 after 依赖修复完成。
+    # 之前统一先卡 repaired，导致 which=before 在未修复时也返回409。
+    if which == "after" and meta.get("status") != "repaired":
+        raise HTTPException(409, "尚未完成修复")
 
     def parse_triple(text: str, name: str, default: float):
         if not text:
@@ -796,17 +811,22 @@ def download(job_id: str, fmt: str = "stl",
     stem = Path(meta["filename"]).stem or "model"
 
     if not has_transform:
-        path = job_dir(job_id) / (f"repaired.{fmt}" if which == "after"
-                                  else f"original{meta['ext']}")
-        if not path.exists() and fmt == "obj" and which == "after":
-            stl_path = job_dir(job_id) / "repaired.stl"
-            if not stl_path.exists():
-                raise HTTPException(404, "文件不存在")
-            try:
-                mesh, _ = mr.load_mesh(stl_path.read_bytes(), "repaired.stl")
-                path.write_bytes(mr.export_obj(mesh))
-            except Exception as exc:
-                raise HTTPException(500, f"OBJ 转换失败：{exc}")
+        # fmt 是输出格式契约，不能因为源文件是 STL 就把二进制 STL 原样
+        # 命名为 .obj 返回；修复前/后两种来源都按请求格式转换并缓存。
+        src_path = job_dir(job_id) / ("repaired.stl" if which == "after"
+                                      else f"original{meta['ext']}")
+        path = (job_dir(job_id) / f"repaired.{fmt}" if which == "after"
+                else job_dir(job_id) / f"original_requested.{fmt}")
+        if not path.exists():
+            src_suffix = src_path.suffix.lower()
+            if src_suffix == f".{fmt}":
+                path = src_path
+            elif src_path.exists():
+                try:
+                    mesh, _ = mr.load_mesh(src_path.read_bytes(), src_path.name)
+                    path.write_bytes(mr.export_obj(mesh) if fmt == "obj" else mr.export_stl(mesh))
+                except Exception as exc:
+                    raise HTTPException(500, f"{fmt.upper()} 转换失败：{exc}")
         if not path.exists():
             raise HTTPException(404, "文件不存在")
         suffix = "" if which == "after" else "_original"
@@ -931,7 +951,12 @@ def geometry(job_id: str, which: str = "before", fmt: str = "bin",
              lod: str = "full"):
     """返回可直接渲染的几何。fmt=bin（默认，紧凑二进制）/ json（兼容）"""
     meta = read_meta(job_id)
-    which = "after" if which == "after" else "before"
+    if which not in ("before", "after"):
+        raise HTTPException(400, "which 只能是 before 或 after")
+    if fmt not in ("bin", "json"):
+        raise HTTPException(400, "fmt 只能是 bin 或 json")
+    if lod not in ("low", "full"):
+        raise HTTPException(400, "lod 只能是 low 或 full")
     if which == "after" and meta.get("status") != "repaired":
         raise HTTPException(409, "尚未完成修复")
     path = job_dir(job_id) / (f"original{meta['ext']}" if which == "before" else "repaired.stl")
@@ -953,8 +978,9 @@ def geometry(job_id: str, which: str = "before", fmt: str = "bin",
                     headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/preview/{job_id}")
+@app.get("/api/preview/{job_id}", deprecated=True)
 def preview(job_id: str, which: str = "after"):
+    """已废弃的旧预览入口；请用 /api/geometry（按需打包二进制/JSON）。"""
     read_meta(job_id)
     name = "preview_after.stl" if which == "after" else "preview_before.stl"
     path = job_dir(job_id) / name
