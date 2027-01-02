@@ -2472,6 +2472,47 @@ def _smooth(mesh: trimesh.Trimesh, iters: int, log: Callable[[str], None]) -> tr
     return mesh
 
 
+def _ensure_unique_float32_vertices(mesh: trimesh.Trimesh, log=None) -> trimesh.Trimesh:
+    """让拓扑上不同的顶点在 STL float32 序列化后仍不重合。
+
+    MeshLab/补洞会在双精度坐标里产生极近但独立的薄壁顶点；若直接 export_stl，
+    转 float32 后它们坐标相同，重载会塌成数十万假非流形边。对仅在 float32
+    才会碰撞的顶点，沿固定单位方向做对称的亚微米级序号偏移（相对模型对角线
+    5e-6），不改变连接关系、面积/体积在数值误差内。"""
+    v = np.asarray(mesh.vertices, dtype=np.float64)
+    nv = len(v)
+    if nv == 0:
+        return mesh
+    v32 = np.ascontiguousarray(v, dtype=np.float32)
+    _, inv, counts = np.unique(v32, axis=0, return_inverse=True, return_counts=True)
+    inv = inv.reshape(-1)
+    dup_idx = np.flatnonzero(counts[inv] > 1)
+    if len(dup_idx) == 0:
+        return mesh
+    diag = float(np.linalg.norm(np.ptp(v, axis=0)))
+    eps = max(diag * 5e-6, float(np.finfo(np.float32).eps) * max(1.0, float(np.abs(v).max())) * 8.0)
+    direction = np.array([0.2672612419, 0.5345224838, 0.8017837257], dtype=np.float64)
+    # 同一 float32 碰撞组内编号 0..count-1，对称展开，保持原中心近似不变。
+    group = inv[dup_idx]
+    order = np.argsort(group, kind="stable")
+    sorted_idx = dup_idx[order]
+    sorted_group = group[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(sorted_group) != 0) + 1]
+    # 用每个位置所属组起点计算 rank（无需稀疏 dictionary）
+    group_start_pos = np.zeros(len(sorted_idx), dtype=np.int64)
+    for a, b in zip(starts, np.r_[starts[1:], len(sorted_idx)]):
+        group_start_pos[a:b] = a
+    rank = np.arange(len(sorted_idx), dtype=np.float64) - group_start_pos
+    gcount = counts[sorted_group].astype(np.float64)
+    offsets = (rank - (gcount - 1.0) / 2.0) * eps
+    v2 = v.copy()
+    v2[sorted_idx] += offsets[:, None] * direction[None, :]
+    out = trimesh.Trimesh(vertices=v2, faces=np.asarray(mesh.faces, dtype=np.int64), process=False)
+    if log:
+        log(f"float32 坐标保护：{len(dup_idx):,} 个薄壁/重合顶点沿固定方向做 {eps:.3g}mm 级对称偏移，保持流形")
+    return out
+
+
 def repair(path: str, filename: str, options: Optional[Dict] = None,
            progress: Optional[Callable[[int, str], None]] = None) -> Dict:
     """完整修复流程（从文件读，避免调用方把整个文件再读进内存）。
@@ -2880,6 +2921,8 @@ def repair(path: str, filename: str, options: Optional[Dict] = None,
         from part_guard import restore_protected_parts
         m, _restored = restore_protected_parts(m, protected_parts, log)
 
+    # STL 只存 float32：在统计/导出前保护薄壁顶点，确保重载后的拓扑与内存一致。
+    m = _ensure_unique_float32_vertices(m, log)
     m.remove_unreferenced_vertices()
     after = stats(m, deep=(len(m.faces) <= 2_000_000))
     # 最终几何安全验收：任何修复路线都不得把模型改成另一形状。

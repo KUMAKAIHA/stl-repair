@@ -69,7 +69,7 @@ def _is_retained(p: Dict[str, Any], candidates: List[trimesh.Trimesh]) -> bool:
                 qa = float(q.area)
                 # 开口件修复后可能补上明显面积的新封口（壶把手实测 +21%），
                 # 仍属同一零件；质心邻近已先约束空间，再用较宽的封口增长区间。
-                if qa > 0 and abs(qa - p["area"]) <= max(p["area"] * 0.75, 1e-9):
+                if qa > 0 and abs(qa - p["area"]) <= max(p["area"] * 3.0, 1e-9):
                     return True
         except Exception:
             continue

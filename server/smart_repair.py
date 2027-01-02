@@ -61,6 +61,72 @@ def _finish_closed_shells(candidate, log):
         log(f"分壳体收尾跳过：{type(exc).__name__}: {exc}")
         return None
 
+
+def _complete_shells_independently(mesh, log):
+    """服务器专属：按原始连通壳逐件封口、逐件翻正，不混在一起重建。
+
+    薄壁杯/装饰把手常由多个独立开口曲面片组成。直接 MeshFix 整网会舍弃
+    开口片，隐式重建会磨平整杯；这里让已闭合实体原样保留，每个开口片单独
+    用 MeshLab 沿真实边界封口，失败的自相交过滤回退到不加自交过滤，最后
+    逐壳按有符号体积翻正，并用 float32 坐标保护防止 STL 重载塌边。
+    """
+    try:
+        import pymeshlab
+        from mesh_repair import _ensure_unique_float32_vertices as _uniq
+        parts = mesh.split(only_watertight=False)
+        if not parts:
+            return None
+        keep = []
+        closed_existing = 0
+        repaired = 0
+        for p in parts:
+            if len(p.faces) == 0:
+                continue
+            if bool(p.is_watertight) and bool(p.is_winding_consistent) and float(p.volume) > 0:
+                keep.append(p.copy())
+                closed_existing += 1
+                continue
+            got = None
+            max_hole = max(30, int(len(p.faces)) * 3)
+            for guarded in (True, False):
+                ms = pymeshlab.MeshSet()
+                try:
+                    ms.add_mesh(pymeshlab.Mesh(
+                        vertex_matrix=np.asarray(p.vertices, dtype=np.float64),
+                        face_matrix=np.asarray(p.faces, dtype=np.int32)))
+                    ms.apply_filter("meshing_close_holes", maxholesize=max_hole,
+                                    selfintersection=guarded, refinehole=False)
+                    cm = ms.current_mesh()
+                    q = trimesh.Trimesh(vertices=np.asarray(cm.vertex_matrix(), dtype=np.float64),
+                                        faces=np.asarray(cm.face_matrix(), dtype=np.int64), process=False)
+                    if len(q.faces) > 0 and bool(q.is_watertight) and bool(q.is_winding_consistent):
+                        if float(q.volume) < 0:
+                            q.invert()
+                        if float(q.volume) > 0:
+                            got = q
+                            break
+                except Exception:
+                    continue
+                finally:
+                    try:
+                        ms.clear()
+                    except Exception:
+                        pass
+            if got is None:
+                return None
+            keep.append(got)
+            repaired += 1
+        out = trimesh.util.concatenate(keep) if len(keep) > 1 else keep[0]
+        out = _uniq(out, None)
+        if not (out.is_watertight and out.is_winding_consistent and float(out.volume) > 0):
+            return None
+        log(f"服务器分壳封口：原样保留 {closed_existing} 个闭合实体，逐件封合并翻正 {repaired} 个开口曲面，"
+            f"共 {len(keep)} 个闭合正体积壳体")
+        return out
+    except Exception as exc:
+        log(f"服务器分壳封口跳过：{type(exc).__name__}: {exc}")
+        return None
+
 # 不设硬编码面数上限；旧值曾把 199 万面茶壶挡在同源本地候选与保形流程之外。
 SMART_MAX_FACES = float("inf")
 _PACK = 67108864.0   # 2^26，与本地 JS 的边键一致（顶点数 < 6700 万）
@@ -618,6 +684,19 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
                 return {"before": before, "mesh": js_candidate,
                         "meta": {"faces": len(js_candidate.faces), "area": js_rep_value["area"],
                                  "max_face": js_rep_value["maxFace"], "path": "local_shared_worker"}}
+        # 服务器专属候选：对原始各连通曲面片分别封口并逐壳翻正。不把开口的
+        # 真实薄壁装饰件当成本地候选的“寄生面”删掉，也不把整件磨平重采样。
+        shell_candidate = None
+        if not base_rep["closed"]:
+            report(28, "服务器独立候选：分壳保形封口")
+            _cs_t = time.time()
+            shell_candidate = _complete_shells_independently(before, log)
+            if shell_candidate is not None:
+                _sr = ge.geometry_report(shell_candidate)
+                _sg, _ = ge.geometry_gate(base_rep, _sr)
+                _ss = ge.geometry_score(base_rep, _sr) if _sg else 1e9
+                log(f"服务器分壳封口候选：{len(shell_candidate.faces):,} 面，闭合={_sr['closed']}，"
+                    f"评分={_ss:.3f}（{time.time()-_cs_t:.1f}s）")
         if not base_rep["closed"]:
             try:
                 import pymeshfix
@@ -641,6 +720,8 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
                     _fc = [("meshfix_direct", fast_out)]
                     if js_candidate is not None and js_gate_ok:
                         _fc.append(("local_shared_worker", js_candidate))
+                    if shell_candidate is not None:
+                        _fc.append(("server_shell_closure", shell_candidate))
                     jarb = ge.arbitrate_candidates(before, _fc)
                     for d in jarb["decisions"]:
                         if d["name"] != "original":
@@ -694,6 +775,8 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
                           ("meshfix_limited_then_repair", staged_candidate)]
                 if js_candidate is not None and js_gate_ok:
                     _early.append(("local_shared_worker", js_candidate))
+                if shell_candidate is not None:
+                    _early.append(("server_shell_closure", shell_candidate))
                 early_arb = ge.arbitrate_candidates(before, _early)
                 er = early_arb["report"]
                 if er["closed"] and early_arb["score"] <= 0.90:
@@ -749,6 +832,8 @@ def try_smart_repair(mesh: trimesh.Trimesh, log, opts: Optional[Dict[str, Any]] 
         candidates = []
         if js_candidate is not None and js_gate_ok:
             candidates.append(("local_shared_worker", js_candidate))
+        if shell_candidate is not None:
+            candidates.append(("server_shell_closure", shell_candidate))
         local_score = None
         if local_out is not None:
             lr = ge.geometry_report(local_out)
