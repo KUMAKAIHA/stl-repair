@@ -199,17 +199,21 @@ class TaskRunner:
         self._started = False
         self._dispatcher: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._dispatch_failures: Dict[str, int] = {}
 
-    # ---------------- 生命周期 ----------------
-    def start(self) -> None:
-        if self._started:
-            return
-        self._pool = ProcessPoolExecutor(
+    def _new_pool(self) -> ProcessPoolExecutor:
+        return ProcessPoolExecutor(
             max_workers=self.workers,
             mp_context=self._ctx,
             initializer=repair_worker.init_worker,
             max_tasks_per_child=int(os.environ.get("STLREPAIR_TASKS_PER_CHILD", "1")),
         )
+
+    # ---------------- 生命周期 ----------------
+    def start(self) -> None:
+        if self._started:
+            return
+        self._pool = self._new_pool()
         self._stop.clear()
         self._dispatcher = threading.Thread(target=self._dispatch_loop,
                                            name="repair-dispatcher", daemon=True)
@@ -303,10 +307,36 @@ class TaskRunner:
                 fut = self._pool.submit(repair_worker.run_repair_task, job_id, *args,
                                         mem_limit_gb=child_limit)
             except Exception as exc:
+                # 进程池可能因上一个 worker 被 OOM/SIGKILL 或 max_tasks_per_child
+                # 退出竞态而进入 BrokenProcessPool。此前这里只写 _done=error，
+                # 不记录原因也不重建池：之后所有任务都会提交失败并显示通用
+                # “修复失败/无日志”，看起来像所有模型突然都不能修。
+                reason = f"任务调度失败：{type(exc).__name__}: {exc}"
+                attempts = self._dispatch_failures.get(job_id, 0) + 1
+                self._dispatch_failures[job_id] = attempts
+                try:
+                    print(f"[dispatch] {job_id} 第{attempts}次提交失败：{type(exc).__name__}: {exc}", flush=True)
+                except Exception:
+                    pass
                 with self._cv:
                     self._running.pop(job_id, None)
-                    self._done[job_id] = ("error", time.time())
+                    if attempts <= 1:
+                        # 立即换一个全新执行器，并把任务放回队首重试一次。
+                        self._pending.appendleft(job)
+                    else:
+                        self._last_error[job_id] = (reason + "（重建进程池后仍失败）", "worker")
+                        self._done[job_id] = ("error", time.time())
                     self._cv.notify_all()
+                try:
+                    old = self._pool
+                    self._pool = self._new_pool()
+                    if old is not None:
+                        old.shutdown(wait=False, cancel_futures=True)
+                except Exception as pool_exc:
+                    with self._cv:
+                        self._last_error[job_id] = (reason + f"；重建进程池失败：{pool_exc}", "worker")
+                        self._done[job_id] = ("error", time.time())
+                        self._cv.notify_all()
                 continue
             fut.add_done_callback(lambda f, jid=job_id: self._on_done(jid, f))
 
